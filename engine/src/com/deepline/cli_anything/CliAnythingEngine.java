@@ -536,11 +536,60 @@ public class CliAnythingEngine {
 
             if (bridge != null) {
                 woke |= wakeObjectSemanticsFields(bridge);
-                // Set bridge.isAccessibleNavigation / accessibilityFeatureFlags and push to Flutter if present
                 woke |= invokeNoArgMethod(bridge, "sendLatestAccessibilityFlagsToFlutter");
+                // R8-proof wake-up: invoke Android framework AccessibilityStateChangeListener.onAccessibilityStateChanged(true)
+                // and traverse up to depth 3 to find non-obfuscable io.flutter.embedding.engine.FlutterJNI.setSemanticsEnabled(true)!
+                woke |= wakeObfuscatedFlutterTree(bridge, 0, new HashSet<>());
             }
+            woke |= wakeObfuscatedFlutterTree(flutterView, 0, new HashSet<>());
         } catch (Throwable e) {
             Log.w(TAG, "wakeFlutterSemantics err: " + e.getMessage());
+        }
+        return woke;
+    }
+
+    private boolean wakeObfuscatedFlutterTree(Object obj, int depth, Set<Integer> seen) {
+        if (obj == null || depth > 3) return false;
+        int id = System.identityHashCode(obj);
+        if (!seen.add(id)) return false;
+        boolean woke = false;
+        Class<?> cls = obj.getClass();
+        String cn = cls.getName();
+
+        if ("io.flutter.embedding.engine.FlutterJNI".equals(cn)) {
+            woke |= invokeBoolMethod(obj, "setSemanticsEnabled", true);
+            woke |= invokeIntMethod(obj, "setAccessibilityFeatures", 1);
+            return woke;
+        }
+        if (obj instanceof android.view.accessibility.AccessibilityManager.AccessibilityStateChangeListener) {
+            try {
+                ((android.view.accessibility.AccessibilityManager.AccessibilityStateChangeListener) obj)
+                        .onAccessibilityStateChanged(true);
+                woke = true;
+            } catch (Throwable ignored) {}
+        }
+
+        // Only traverse into app/flutter/obfuscated objects, skip JDK/Android system graphs
+        if (depth > 0 && (cn.startsWith("java.") || cn.startsWith("android.") || cn.startsWith("androidx."))) {
+            return woke;
+        }
+        Class<?> cur = cls;
+        int superDepth = 0;
+        while (cur != null && cur != Object.class && superDepth < 3) {
+            for (Field f : cur.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (ft.isPrimitive() || ft.isArray() || ft == String.class) continue;
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(obj);
+                    if (val != null) {
+                        woke |= wakeObfuscatedFlutterTree(val, depth + 1, seen);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            cur = cur.getSuperclass();
+            superDepth++;
         }
         return woke;
     }
@@ -626,7 +675,7 @@ public class CliAnythingEngine {
             collectVirtualHosts(a.getWindow().getDecorView(), hosts);
             boolean didWake = false;
             for (View h : hosts) {
-                if (wake && h.getClass().getName().contains("FlutterView")) {
+                if (wake) {
                     // Check if flutterSemanticsTree is already populated
                     AccessibilityNodeProvider p = h.getAccessibilityNodeProvider();
                     if (p != null && countFlutterTreeNodes(p) <= 1) {
@@ -658,12 +707,12 @@ public class CliAnythingEngine {
 
                 if (provider != null) {
                     int extracted = 0;
-                    // Path A: Direct Flutter SemanticsNode tree (100% immune to Android hidden-API childId restrictions!)
-                    if (provider.getClass().getName().contains("AccessibilityBridge") || h.getClass().getName().contains("FlutterView")) {
-                        extracted = extractFlutterSemanticsTree(h, provider, flt, refs, out);
+                    // Path A: Direct Flutter SemanticsNode tree (100% R8-proof & Hidden-API-free!)
+                    extracted = extractFlutterSemanticsTree(h, provider, flt, refs, out);
+                    if (extracted > 0) {
                         hi.put("method", "flutterSemanticsTree");
                     }
-                    // Path B: Universal AccessibilityNodeProvider traversal (Jetpack Compose, custom views, or Flutter fallback)
+                    // Path B: Universal AccessibilityNodeProvider traversal (Jetpack Compose, custom views, or fallback)
                     if (extracted == 0) {
                         Set<Integer> visited = new HashSet<>();
                         walkProviderNode(h, provider, AccessibilityNodeProvider.HOST_VIEW_ID, flt, refs, out, visited, 0);
@@ -699,6 +748,8 @@ public class CliAnythingEngine {
     }
 
     private Map<?, ?> findFlutterSemanticsMap(Object bridge) {
+        Map<?, ?> best = null;
+        int bestSize = -1;
         Class<?> cur = bridge.getClass();
         int depth = 0;
         while (cur != null && cur != Object.class && depth < 3) {
@@ -709,21 +760,24 @@ public class CliAnythingEngine {
                     Object v = f.get(bridge);
                     if (!(v instanceof Map)) continue;
                     Map<?, ?> mp = (Map<?, ?>) v;
-                    if (mp.isEmpty()) {
-                        if (f.getName().toLowerCase().contains("semantics")) return mp;
-                        continue;
-                    }
+                    if (mp.isEmpty()) continue;
                     Object sampleK = mp.keySet().iterator().next();
                     Object sampleV = mp.values().iterator().next();
-                    if (sampleK instanceof Integer && sampleV != null && sampleV.getClass().getName().contains("SemanticsNode")) {
-                        return mp;
+                    if (!(sampleK instanceof Integer) || sampleV == null) continue;
+                    if (sampleV instanceof Number || sampleV instanceof CharSequence || sampleV instanceof Boolean) continue;
+                    // R8-proof match: Flutter's flutterSemanticsTree always contains root virtual ID 0
+                    if (mp.containsKey(0) || sampleV.getClass().getName().contains("SemanticsNode")) {
+                        if (mp.size() > bestSize) {
+                            best = mp;
+                            bestSize = mp.size();
+                        }
                     }
                 } catch (Throwable ignored) {}
             }
             cur = cur.getSuperclass();
             depth++;
         }
-        return null;
+        return best;
     }
 
     private int extractFlutterSemanticsTree(View host, AccessibilityNodeProvider provider, String flt, List<VirtualRef> refs, JSONArray out) throws Exception {
