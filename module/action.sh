@@ -5,7 +5,7 @@ DEX_FILE="/data/adb/cli_anything/engine.dex"
 
 SCOPE_CNT=0
 if [ -f "$SCOPE_FILE" ]; then
-    SCOPE_CNT=$(grep -cve '^[[:space:]]*\(#\|$\)' "$SCOPE_FILE" 2>/dev/null || echo 0)
+    SCOPE_CNT=$(grep -Evc '^[[:space:]]*(#|$)' "$SCOPE_FILE" 2>/dev/null || echo 0)
 fi
 
 SOCK_CNT=$(grep -c '@cli_anything\.' /proc/net/unix 2>/dev/null || echo 0)

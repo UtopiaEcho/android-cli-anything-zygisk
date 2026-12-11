@@ -189,7 +189,7 @@ public class CliAnythingEngine {
     }
 
     private Activity resolveTopActivity() {
-        Activity a = resolveTopActivity();
+        Activity a = mTopActivity.get();
         if (a != null && !a.isFinishing() && !a.isDestroyed()) {
             return a;
         }
@@ -350,7 +350,7 @@ public class CliAnythingEngine {
         Runtime rt = Runtime.getRuntime();
         r.put("heapUsedMB", Math.round((rt.totalMemory() - rt.freeMemory()) / 104857.6) / 10.0);
         r.put("heapMaxMB", Math.round(rt.maxMemory() / 104857.6) / 10.0);
-        Activity a = mTopActivity.get();
+        Activity a = resolveTopActivity();
         if (a != null && !a.isFinishing() && !a.isDestroyed()) {
             r.put("activity", a.getClass().getName());
             CharSequence title = a.getTitle();
