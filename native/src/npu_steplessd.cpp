@@ -520,6 +520,13 @@ struct SteplessEngine {
     double model_load_ms = 0.0;
     int small_req_streak = 0;
 
+    static void mtmd_timing_log_cb(enum ggml_log_level level, const char * text, void *) {
+        if (level >= GGML_LOG_LEVEL_WARN ||
+            (text && (strstr(text, "encoded in") || strstr(text, "decoded") || strstr(text, "mtmd") || strstr(text, "Vulkan")))) {
+            fputs(text, stderr);
+        }
+    }
+
     static void quiet_log_cb(enum ggml_log_level level, const char * text, void *) {
         if (level >= GGML_LOG_LEVEL_WARN) {
             fputs(text, stderr);
@@ -740,7 +747,7 @@ struct SteplessEngine {
             return false;
         }
         double t0 = now_us();
-        mtmd_helper_log_set(quiet_log_cb, nullptr);
+        mtmd_helper_log_set(mtmd_timing_log_cb, nullptr);
         mtmd_context_params mp = mtmd_context_params_default();
         if (vision_device == "CPU" || vision_device == "cpu" || vision_device == "none") {
             mp.use_gpu = false;
