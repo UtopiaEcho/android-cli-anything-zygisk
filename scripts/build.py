@@ -18,7 +18,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DIST = os.path.join(ROOT, "dist")
-VERSION = "v3.1.0"
+VERSION = "v3.2.0"
 MODID = "cli_anything_zygisk"
 IS_WIN = platform.system() == "Windows"
 
@@ -177,14 +177,14 @@ def build_zygisk_so(ndk_bin, abi, clang_name):
     return out_so
 
 
-def build_hub_daemon(ndk_bin):
+def build_pie_bin(ndk_bin, src_rel, bin_name):
     cxx = os.path.join(ndk_bin, "aarch64-linux-android26-clang++" + (".cmd" if IS_WIN else ""))
     strip_tool = os.path.join(ndk_bin, "llvm-strip.exe" if IS_WIN else "llvm-strip")
     readelf_tool = os.path.join(ndk_bin, "llvm-readelf.exe" if IS_WIN else "llvm-readelf")
 
     out_dir = os.path.join(BUILD, "bin")
     os.makedirs(out_dir, exist_ok=True)
-    out_bin = os.path.join(out_dir, "cli_anythingd")
+    out_bin = os.path.join(out_dir, bin_name)
 
     cmd = [
         cxx,
@@ -200,7 +200,7 @@ def build_hub_daemon(ndk_bin):
         "-fdata-sections",
         "-Wall",
         "-Wextra",
-        os.path.join(ROOT, "native", "src", "hub_daemon.cpp"),
+        os.path.join(ROOT, src_rel),
         "-o", out_bin,
         "-Wl,--as-needed",
         "-Wl,-z,max-page-size=16384",
@@ -214,9 +214,9 @@ def build_hub_daemon(ndk_bin):
         run([strip_tool, "--strip-all", out_bin])
     verify_elf(readelf_tool, out_bin)
 
-    dist_bin = os.path.join(DIST, "cli_anythingd")
+    dist_bin = os.path.join(DIST, bin_name)
     shutil.copy2(out_bin, dist_bin)
-    print(f"[OK] Built cli_anythingd: {os.path.getsize(out_bin):,} bytes (PIE, zero libc++_shared)", flush=True)
+    print(f"[OK] Built {bin_name}: {os.path.getsize(out_bin):,} bytes (PIE, zero libc++_shared)", flush=True)
     return out_bin
 
 
@@ -232,7 +232,7 @@ def zip_add_file(zf, src_path, arcname, mode=0o644, force_lf=False):
     zf.writestr(zi, data)
 
 
-def package_zip(dex_path, so64_path, so32_path, daemon_path):
+def package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path):
     mod_root = os.path.join(ROOT, "module")
     out_zip = os.path.join(DIST, f"{MODID}-{VERSION}.zip")
     text_lf_files = {
@@ -261,6 +261,7 @@ def package_zip(dex_path, so64_path, so32_path, daemon_path):
         zip_add_file(zf, so64_path, "zygisk/arm64-v8a.so", mode=0o755, force_lf=False)
         zip_add_file(zf, so32_path, "zygisk/armeabi-v7a.so", mode=0o755, force_lf=False)
         zip_add_file(zf, daemon_path, "bin/cli_anythingd", mode=0o755, force_lf=False)
+        zip_add_file(zf, cli_path, "bin/cli", mode=0o755, force_lf=False)
         zip_add_file(zf, dex_path, "engine.dex", mode=0o644, force_lf=False)
 
     print(f"[SUCCESS] Packaged {out_zip} ({os.path.getsize(out_zip):,} bytes)", flush=True)
@@ -278,8 +279,9 @@ def main():
     dex_path = build_engine_dex(sdk_root)
     so64_path = build_zygisk_so(ndk_bin, "arm64-v8a", "aarch64-linux-android26-clang++")
     so32_path = build_zygisk_so(ndk_bin, "armeabi-v7a", "armv7a-linux-androideabi26-clang++")
-    daemon_path = build_hub_daemon(ndk_bin)
-    package_zip(dex_path, so64_path, so32_path, daemon_path)
+    daemon_path = build_pie_bin(ndk_bin, os.path.join("native", "src", "hub_daemon.cpp"), "cli_anythingd")
+    cli_path = build_pie_bin(ndk_bin, os.path.join("native", "src", "cli_client.cpp"), "cli")
+    package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path)
 
 
 if __name__ == "__main__":

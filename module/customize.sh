@@ -55,6 +55,7 @@ for binf in \
     "$MODPATH/zygisk/arm64-v8a.so" \
     "$MODPATH/zygisk/armeabi-v7a.so" \
     "$MODPATH/bin/cli_anythingd" \
+    "$MODPATH/bin/cli" \
     "$MODPATH/service.sh" \
     "$MODPATH/action.sh" \
     "$MODPATH/uninstall.sh"; do
