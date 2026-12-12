@@ -8,7 +8,12 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
     sleep 1
 done
 
+if [ -x "$MODDIR/bin/cli" ]; then
+    ln -sf "$MODDIR/bin/cli" /data/adb/cli_anything/cli 2>/dev/null || true
+    [ -d /data/adb/ksu/bin ] && ln -sf "$MODDIR/bin/cli" /data/adb/ksu/bin/cli 2>/dev/null || true
+fi
+
 if [ -x "$DAEMON" ]; then
-    # Abstract socket @cli_anything_hub guarantees singleton execution
-    "$DAEMON" </dev/null >/dev/null 2>&1 &
+    # Abstract socket @cli_anything_hub guarantees singleton execution (self-daemonizes)
+    "$DAEMON"
 fi

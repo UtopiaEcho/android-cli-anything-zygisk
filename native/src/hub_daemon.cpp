@@ -16,21 +16,55 @@
 namespace {
 
 constexpr const char *kHubSocketName = "cli_anything_hub";
-constexpr const char *kVersion = "3.1.0";
+constexpr const char *kScopePath = "/data/adb/cli_anything/scope.txt";
+constexpr const char *kVersion = "3.2.0";
 constexpr size_t kMaxReqBytes = 256 * 1024;
 constexpr size_t kMaxRespBytes = 2 * 1024 * 1024;
+
+struct StrBuf {
+    char *data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+
+    void init(size_t initial = 512) {
+        cap = initial;
+        len = 0;
+        data = static_cast<char *>(malloc(cap));
+        if (data) data[0] = '\0';
+    }
+    void free_buf() {
+        if (data) free(data);
+        data = nullptr;
+        len = cap = 0;
+    }
+    bool append(const char *s, size_t n) {
+        if (!data) init(n + 256);
+        if (!data) return false;
+        if (len + n + 1 > cap) {
+            size_t nc = cap ? cap * 2 : 512;
+            while (nc < len + n + 1) nc *= 2;
+            char *nd = static_cast<char *>(realloc(data, nc));
+            if (!nd) return false;
+            data = nd;
+            cap = nc;
+        }
+        memcpy(data + len, s, n);
+        len += n;
+        data[len] = '\0';
+        return true;
+    }
+    bool append_str(const char *s) { return append(s, strlen(s)); }
+    bool append_ch(char c) { return append(&c, 1); }
+};
 
 struct FreezeGuard {
     pid_t pid = -1;
     bool thawed_any = false;
     const char *mode = "none";
-    // Up to 2 cgroup v2 freeze files (process cgroup + parent UID cgroup)
     char v2_paths[2][384]{};
     int v2_count = 0;
-    // cgroup v1 freezer path
     char v1_path[384]{};
     bool v1_thawed = false;
-    // SIGSTOP state
     bool sigstop_thawed = false;
 };
 
@@ -69,7 +103,6 @@ bool write_file_str(const char *path, const char *val) {
     return n == static_cast<ssize_t>(len);
 }
 
-// Read one newline-terminated line into heap buffer; returns length or -1 on error.
 ssize_t read_line_alloc(int fd, char **out_buf, size_t max_bytes) {
     size_t cap = 4096;
     size_t len = 0;
@@ -106,19 +139,70 @@ ssize_t read_line_alloc(int fd, char **out_buf, size_t max_bytes) {
     return static_cast<ssize_t>(len);
 }
 
-// Lightweight JSON string extractor for top-level `"key":"value"`.
+// Find top-level JSON key value pointer (skips nested {...} and [...] so batch steps don't collide).
+const char *json_find_top_key(const char *json, const char *key) {
+    const char *p = json;
+    while (*p && isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p != '{') return nullptr;
+    ++p;
+    int depth = 1;
+    size_t klen = strlen(key);
+    while (*p && depth > 0) {
+        while (*p && (isspace(static_cast<unsigned char>(*p)) || *p == ',')) ++p;
+        if (*p == '}') return nullptr;
+        if (*p == '"') {
+            const char *ks = ++p;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) ++p;
+                ++p;
+            }
+            size_t cur_len = static_cast<size_t>(p - ks);
+            if (*p == '"') ++p;
+            while (*p && isspace(static_cast<unsigned char>(*p))) ++p;
+            if (*p == ':') {
+                ++p;
+                while (*p && isspace(static_cast<unsigned char>(*p))) ++p;
+                if (depth == 1 && cur_len == klen && memcmp(ks, key, klen) == 0) {
+                    return p;
+                }
+            }
+            // Skip value
+            if (*p == '"') {
+                ++p;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && p[1]) ++p;
+                    ++p;
+                }
+                if (*p == '"') ++p;
+            } else if (*p == '{' || *p == '[') {
+                int d = 1;
+                ++p;
+                bool in_str = false;
+                while (*p && d > 0) {
+                    if (in_str) {
+                        if (*p == '\\' && p[1]) ++p;
+                        else if (*p == '"') in_str = false;
+                    } else {
+                        if (*p == '"') in_str = true;
+                        else if (*p == '{' || *p == '[') ++d;
+                        else if (*p == '}' || *p == ']') --d;
+                    }
+                    ++p;
+                }
+            } else {
+                while (*p && *p != ',' && *p != '}') ++p;
+            }
+        } else {
+            ++p;
+        }
+    }
+    return nullptr;
+}
+
 bool json_get_string(const char *json, const char *key, char *out, size_t out_cap) {
     out[0] = '\0';
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    if (*p != ':') return false;
-    ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    if (*p != '"') return false;
+    const char *p = json_find_top_key(json, key);
+    if (!p || *p != '"') return false;
     ++p;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < out_cap) {
@@ -129,7 +213,33 @@ bool json_get_string(const char *json, const char *key, char *out, size_t out_ca
     return i > 0;
 }
 
-// Find PID whose /proc/<pid>/cmdline exact-matches pkg.
+bool json_get_int(const char *json, const char *key, int *out_val) {
+    const char *p = json_find_top_key(json, key);
+    if (!p) return false;
+    if (*p != '-' && !isdigit(static_cast<unsigned char>(*p))) return false;
+    *out_val = atoi(p);
+    return true;
+}
+
+bool json_get_bool(const char *json, const char *key, bool def_val) {
+    const char *p = json_find_top_key(json, key);
+    if (!p) return def_val;
+    if (strncmp(p, "true", 4) == 0) return true;
+    if (strncmp(p, "false", 5) == 0) return false;
+    return def_val;
+}
+
+bool is_safe_token(const char *s) {
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/' || c == ':' || c == '$')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pid_t find_pid_by_pkg(const char *pkg) {
     DIR *dir = opendir("/proc");
     if (!dir) return -1;
@@ -149,6 +259,35 @@ pid_t find_pid_by_pkg(const char *pkg) {
     }
     closedir(dir);
     return found;
+}
+
+bool detect_foreground_pkg(char *out, size_t cap) {
+    out[0] = '\0';
+    FILE *fp = popen("dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp'", "r");
+    if (!fp) return false;
+    char line[512];
+    bool ok = false;
+    while (fgets(line, sizeof(line), fp)) {
+        const char *u = strstr(line, " u0 ");
+        if (!u) u = strstr(line, " u");
+        if (!u) continue;
+        const char *p = strchr(u + 2, ' ');
+        if (!p) continue;
+        ++p;
+        const char *slash = strchr(p, '/');
+        if (!slash) continue;
+        size_t len = static_cast<size_t>(slash - p);
+        if (len > 2 && len < cap && strchr(p, '.') != nullptr && strchr(p, '.') < slash) {
+            memcpy(out, p, len);
+            out[len] = '\0';
+            if (strcmp(out, "NotificationShade") != 0 && strcmp(out, "com.android.systemui") != 0) {
+                ok = true;
+                break;
+            }
+        }
+    }
+    pclose(fp);
+    return ok;
 }
 
 void try_thaw_v2_path(FreezeGuard *g, const char *cg_dir) {
@@ -171,7 +310,6 @@ void thaw_process(pid_t pid, FreezeGuard *g) {
     g->pid = pid;
     if (pid <= 1) return;
 
-    // 1. Parse /proc/<pid>/cgroup for cgroup v2 (0::<rel>) and cgroup v1 (freezer:<rel>)
     char cg_path[64];
     snprintf(cg_path, sizeof(cg_path), "/proc/%d/cgroup", static_cast<int>(pid));
     char cg_buf[2048];
@@ -185,15 +323,12 @@ void thaw_process(pid_t pid, FreezeGuard *g) {
                 const char *rel = line + 3;
                 char dir_full[360];
                 snprintf(dir_full, sizeof(dir_full), "/sys/fs/cgroup%s", rel);
-                // Check exact process cgroup first
                 try_thaw_v2_path(g, dir_full);
-                // Also check parent UID cgroup (some third-party freezers freeze uid_<N>)
                 char *slash = strrchr(dir_full, '/');
                 if (slash && slash > dir_full + 14) {
                     *slash = '\0';
                     try_thaw_v2_path(g, dir_full);
                 }
-                // Wait briefly for kernel cgroup.events frozen=0 (usually < 0.3 ms)
                 if (g->v2_count > 0) {
                     char ev_path[384];
                     snprintf(ev_path, sizeof(ev_path), "/sys/fs/cgroup%s/cgroup.events", rel);
@@ -227,36 +362,26 @@ void thaw_process(pid_t pid, FreezeGuard *g) {
         }
     }
 
-    // 2. Also check SIGSTOP (State: T (stopped)) used by older/hybrid tombstones
     char st_path[64];
     snprintf(st_path, sizeof(st_path), "/proc/%d/status", static_cast<int>(pid));
     char st_buf[1024];
     if (read_file_small(st_path, st_buf, sizeof(st_buf))) {
         const char *sp = strstr(st_buf, "\nState:\tT");
         if (!sp && strncmp(st_buf, "State:\tT", 8) == 0) sp = st_buf;
-        if (sp) {
-            if (kill(pid, SIGCONT) == 0) {
-                g->sigstop_thawed = true;
-                g->thawed_any = true;
-                if (strcmp(g->mode, "none") == 0) g->mode = "sigstop";
-                usleep(1000);
-            }
+        if (sp && kill(pid, SIGCONT) == 0) {
+            g->sigstop_thawed = true;
+            g->thawed_any = true;
+            if (strcmp(g->mode, "none") == 0) g->mode = "sigstop";
+            usleep(1000);
         }
     }
 }
 
 void refreeze_process(const FreezeGuard *g) {
     if (!g->thawed_any) return;
-    if (g->sigstop_thawed && g->pid > 1) {
-        kill(g->pid, SIGSTOP);
-    }
-    if (g->v1_thawed && g->v1_path[0]) {
-        write_file_str(g->v1_path, "FROZEN");
-    }
-    // Restore in reverse order (parent first if both were frozen, then child)
-    for (int i = g->v2_count - 1; i >= 0; --i) {
-        write_file_str(g->v2_paths[i], "1");
-    }
+    if (g->sigstop_thawed && g->pid > 1) kill(g->pid, SIGSTOP);
+    if (g->v1_thawed && g->v1_path[0]) write_file_str(g->v1_path, "FROZEN");
+    for (int i = g->v2_count - 1; i >= 0; --i) write_file_str(g->v2_paths[i], "1");
 }
 
 int connect_abstract(const char *name, int timeout_sec) {
@@ -286,23 +411,70 @@ int connect_abstract(const char *name, int timeout_sec) {
     return fd;
 }
 
-void send_json_error(int client_fd, const char *msg) {
-    char buf[512];
-    int n = snprintf(buf, sizeof(buf), "{\"ok\":false,\"_hub\":true,\"error\":\"%s\"}\n", msg);
-    if (n > 0) write_all(client_fd, buf, static_cast<size_t>(n));
+void format_error(StrBuf *out, const char *msg) {
+    out->append_str("{\"ok\":false,\"_hub\":true,\"error\":\"");
+    for (const char *p = msg; *p; ++p) {
+        if (*p == '"' || *p == '\\') out->append_ch('\\');
+        out->append_ch(*p);
+    }
+    out->append_str("\"}");
 }
 
-void handle_hub_sockets(int client_fd) {
-    FILE *fp = fopen("/proc/net/unix", "r");
-    if (!fp) {
-        send_json_error(client_fd, "Cannot read /proc/net/unix");
+void forward_to_app(const char *pkg, const char *req, size_t rlen, StrBuf *out) {
+    pid_t pid = find_pid_by_pkg(pkg);
+    FreezeGuard guard {};
+    if (pid > 1) thaw_process(pid, &guard);
+
+    char target_sock[300];
+    snprintf(target_sock, sizeof(target_sock), "cli_anything.%s", pkg);
+    int app_fd = connect_abstract(target_sock, 8);
+    if (app_fd < 0) {
+        refreeze_process(&guard);
+        char err[360];
+        snprintf(err, sizeof(err), "Cannot connect to @%s (pid=%d, ensure pkg is in scope.txt & restarted)",
+                 target_sock, static_cast<int>(pid));
+        format_error(out, err);
         return;
     }
-    char out[16384];
-    size_t pos = static_cast<size_t>(snprintf(out, sizeof(out), "{\"ok\":true,\"_hub\":true,\"sockets\":["));
+
+    bool sent = write_all(app_fd, req, rlen);
+    if (sent && rlen > 0 && req[rlen - 1] != '\n') sent = write_all(app_fd, "\n", 1);
+
+    char *resp = nullptr;
+    ssize_t resp_len = sent ? read_line_alloc(app_fd, &resp, kMaxRespBytes) : -1;
+    close(app_fd);
+    refreeze_process(&guard);
+
+    if (resp_len <= 0 || !resp) {
+        if (resp) free(resp);
+        format_error(out, "Target app closed connection or timed out");
+        return;
+    }
+
+    while (resp_len > 0 && (resp[resp_len - 1] == '\n' || resp[resp_len - 1] == '\r' || resp[resp_len - 1] == ' ')) {
+        resp[--resp_len] = '\0';
+    }
+    if (resp_len > 2 && resp[resp_len - 1] == '}') {
+        char suffix[128];
+        snprintf(suffix, sizeof(suffix), ",\"_hub\":true,\"_thawed\":%s,\"_thawMode\":\"%s\"}",
+                 guard.thawed_any ? "true" : "false", guard.mode);
+        out->append(resp, static_cast<size_t>(resp_len - 1));
+        out->append_str(suffix);
+    } else {
+        out->append(resp, static_cast<size_t>(resp_len));
+    }
+    free(resp);
+}
+
+void handle_hub_sockets(StrBuf *out) {
+    FILE *fp = fopen("/proc/net/unix", "r");
+    if (!fp) {
+        format_error(out, "Cannot read /proc/net/unix");
+        return;
+    }
+    out->append_str("{\"ok\":true,\"_hub\":true,\"sockets\":[");
     char seen[64][128];
     int seen_cnt = 0;
-
     char line[512];
     while (fgets(line, sizeof(line), fp) && seen_cnt < 64) {
         char *at = strstr(line, "@cli_anything.");
@@ -310,28 +482,334 @@ void handle_hub_sockets(int client_fd) {
         char *end = at;
         while (*end && !isspace(static_cast<unsigned char>(*end))) ++end;
         *end = '\0';
-
         bool dup = false;
         for (int i = 0; i < seen_cnt; ++i) {
-            if (strcmp(seen[i], at) == 0) {
-                dup = true;
-                break;
-            }
+            if (strcmp(seen[i], at) == 0) { dup = true; break; }
         }
         if (dup) continue;
         snprintf(seen[seen_cnt], sizeof(seen[0]), "%s", at);
-        if (seen_cnt > 0 && pos + 2 < sizeof(out)) out[pos++] = ',';
-        pos += static_cast<size_t>(snprintf(out + pos, sizeof(out) - pos, "\"%s\"", at));
+        if (seen_cnt > 0) out->append_ch(',');
+        out->append_ch('"');
+        out->append_str(at);
+        out->append_ch('"');
         seen_cnt++;
     }
     fclose(fp);
-    pos += static_cast<size_t>(snprintf(out + pos, sizeof(out) - pos, "]}\n"));
-    write_all(client_fd, out, pos);
+    out->append_str("]}");
+}
+
+void handle_hub_scope(const char *req, StrBuf *out) {
+    char action[32];
+    if (!json_get_string(req, "action", action, sizeof(action))) {
+        snprintf(action, sizeof(action), "list");
+    }
+    char target[256];
+    json_get_string(req, "pkg", target, sizeof(target));
+
+    char buf[32768];
+    buf[0] = '\0';
+    read_file_small(kScopePath, buf, sizeof(buf));
+
+    if (strcmp(action, "list") == 0) {
+        out->append_str("{\"ok\":true,\"_hub\":true,\"scopePath\":\"/data/adb/cli_anything/scope.txt\",\"packages\":[");
+        int cnt = 0;
+        char *p = buf;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+            char *e = p + strlen(p);
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = '\0';
+            if (*p && *p != '#') {
+                if (cnt++ > 0) out->append_ch(',');
+                out->append_ch('"');
+                out->append_str(p);
+                out->append_ch('"');
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        out->append_str("]}");
+        return;
+    }
+
+    if (!is_safe_token(target)) {
+        format_error(out, "Invalid or missing pkg for scope add/remove");
+        return;
+    }
+
+    StrBuf next;
+    next.init(4096);
+    bool exists = false;
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char raw_line[300];
+        snprintf(raw_line, sizeof(raw_line), "%s", p);
+        // Trim copy for matching
+        char *t = raw_line;
+        while (*t == ' ' || *t == '\t' || *t == '\r') ++t;
+        char *e = t + strlen(t);
+        while (e > t && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = '\0';
+
+        bool is_match = (*t && *t != '#' && strcmp(t, target) == 0);
+        if (is_match) exists = true;
+        if (!(strcmp(action, "remove") == 0 && is_match)) {
+            if (*p || nl) {
+                next.append_str(p);
+                next.append_ch('\n');
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (strcmp(action, "add") == 0 && !exists) {
+        next.append_str(target);
+        next.append_ch('\n');
+    }
+
+    mkdir("/data/adb/cli_anything", 0755);
+    int fd = open(kScopePath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        next.free_buf();
+        format_error(out, "Failed to open scope.txt for write");
+        return;
+    }
+    write_all(fd, next.data, next.len);
+    close(fd);
+    next.free_buf();
+
+    char resp[384];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"_hub\":true,\"action\":\"%s\",\"pkg\":\"%s\"}", action, target);
+    out->append_str(resp);
+}
+
+void handle_hub_wait_node(const char *req, StrBuf *out) {
+    char pkg[256];
+    if (!json_get_string(req, "pkg", pkg, sizeof(pkg))) {
+        if (!detect_foreground_pkg(pkg, sizeof(pkg))) {
+            format_error(out, "wait-node: cannot detect pkg");
+            return;
+        }
+    }
+    char filter[256];
+    json_get_string(req, "filter", filter, sizeof(filter));
+    int timeout_ms = 3000;
+    json_get_int(req, "timeoutMs", &timeout_ms);
+    if (timeout_ms < 100) timeout_ms = 100;
+    if (timeout_ms > 15000) timeout_ms = 15000;
+
+    char mode[32];
+    if (!json_get_string(req, "mode", mode, sizeof(mode))) snprintf(mode, sizeof(mode), "tree");
+
+    char sub_req[512];
+    snprintf(sub_req, sizeof(sub_req), "{\"cmd\":\"%s\",\"filter\":\"%s\"}\n",
+             strcmp(mode, "semantics") == 0 ? "semantics" : "tree", filter);
+
+    struct timeval t0 {}, now {};
+    gettimeofday(&t0, nullptr);
+    int attempts = 0;
+
+    for (;;) {
+        attempts++;
+        StrBuf cur;
+        cur.init(1024);
+        forward_to_app(pkg, sub_req, strlen(sub_req), &cur);
+        int cnt = 0;
+        bool ok = json_get_bool(cur.data, "ok", false);
+        json_get_int(cur.data, "count", &cnt);
+        if (ok && cnt > 0) {
+            out->append(cur.data, cur.len);
+            cur.free_buf();
+            return;
+        }
+        cur.free_buf();
+
+        gettimeofday(&now, nullptr);
+        long elapsed_ms = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_usec - t0.tv_usec) / 1000L;
+        if (elapsed_ms >= timeout_ms) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "wait-node timed out after %ldms (%d attempts) for filter='%s'",
+                     elapsed_ms, attempts, filter);
+            format_error(out, msg);
+            return;
+        }
+        usleep(120000);
+    }
+}
+
+void dispatch_json(const char *req, size_t rlen, StrBuf *out, int depth);
+
+void handle_hub_batch(const char *req, StrBuf *out, int depth) {
+    if (depth > 2) {
+        format_error(out, "Nested batch depth exceeded");
+        return;
+    }
+    const char *p = json_find_top_key(req, "steps");
+    if (!p || *p != '[') {
+        format_error(out, "batch requires a JSON array 'steps'");
+        return;
+    }
+    bool stop_on_err = json_get_bool(req, "stopOnError", true);
+    ++p;
+
+    StrBuf results;
+    results.init(2048);
+    int total = 0;
+    int completed = 0;
+    bool all_ok = true;
+
+    while (*p) {
+        while (*p && (isspace(static_cast<unsigned char>(*p)) || *p == ',')) ++p;
+        if (*p == ']' || !*p) break;
+        if (*p != '{') {
+            all_ok = false;
+            break;
+        }
+        const char *start = p;
+        int d = 1;
+        ++p;
+        bool in_str = false;
+        while (*p && d > 0) {
+            if (in_str) {
+                if (*p == '\\' && p[1]) ++p;
+                else if (*p == '"') in_str = false;
+            } else {
+                if (*p == '"') in_str = true;
+                else if (*p == '{') ++d;
+                else if (*p == '}') --d;
+            }
+            ++p;
+        }
+        size_t slen = static_cast<size_t>(p - start);
+        total++;
+
+        if (all_ok || !stop_on_err) {
+            char *step_copy = static_cast<char *>(malloc(slen + 2));
+            if (!step_copy) break;
+            memcpy(step_copy, start, slen);
+            step_copy[slen] = '\n';
+            step_copy[slen + 1] = '\0';
+
+            StrBuf sres;
+            sres.init(512);
+            dispatch_json(step_copy, slen + 1, &sres, depth + 1);
+            free(step_copy);
+
+            bool step_ok = json_get_bool(sres.data, "ok", false);
+            if (!step_ok) all_ok = false;
+            if (completed > 0) results.append_ch(',');
+            results.append(sres.data, sres.len);
+            sres.free_buf();
+            completed++;
+        }
+    }
+
+    char head[160];
+    snprintf(head, sizeof(head), "{\"ok\":%s,\"_hub\":true,\"completed\":%d,\"total\":%d,\"results\":[",
+             all_ok ? "true" : "false", completed, total);
+    out->append_str(head);
+    if (results.len > 0) out->append(results.data, results.len);
+    out->append_str("]}");
+    results.free_buf();
+}
+
+void dispatch_json(const char *req, size_t rlen, StrBuf *out, int depth) {
+    char hub_cmd[64];
+    if (json_get_string(req, "hub", hub_cmd, sizeof(hub_cmd))) {
+        if (strcmp(hub_cmd, "ping") == 0) {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "{\"ok\":true,\"_hub\":true,\"hub\":\"cli_anythingd\",\"version\":\"%s\",\"pid\":%d}",
+                     kVersion, static_cast<int>(getpid()));
+            out->append_str(buf);
+        } else if (strcmp(hub_cmd, "sockets") == 0) {
+            handle_hub_sockets(out);
+        } else if (strcmp(hub_cmd, "scope") == 0) {
+            handle_hub_scope(req, out);
+        } else if (strcmp(hub_cmd, "fg") == 0) {
+            char fg[256];
+            if (detect_foreground_pkg(fg, sizeof(fg))) {
+                char buf[320];
+                snprintf(buf, sizeof(buf), "{\"ok\":true,\"_hub\":true,\"pkg\":\"%s\"}", fg);
+                out->append_str(buf);
+            } else {
+                format_error(out, "Could not detect foreground package");
+            }
+        } else if (strcmp(hub_cmd, "sleep") == 0) {
+            int ms = 300;
+            json_get_int(req, "ms", &ms);
+            if (ms < 0) ms = 0;
+            if (ms > 10000) ms = 10000;
+            usleep(static_cast<useconds_t>(ms) * 1000u);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"_hub\":true,\"sleptMs\":%d}", ms);
+            out->append_str(buf);
+        } else if (strcmp(hub_cmd, "launch") == 0) {
+            char target[256];
+            if (!json_get_string(req, "target", target, sizeof(target)) || !is_safe_token(target)) {
+                format_error(out, "Invalid or missing target for launch");
+                return;
+            }
+            char cmd[384];
+            if (strchr(target, '/') != nullptr) {
+                snprintf(cmd, sizeof(cmd), "am start -n %s >/dev/null 2>&1", target);
+            } else {
+                snprintf(cmd, sizeof(cmd), "monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1", target);
+            }
+            int rc = system(cmd);
+            char buf[360];
+            snprintf(buf, sizeof(buf), "{\"ok\":%s,\"_hub\":true,\"launched\":\"%s\",\"rc\":%d}",
+                     rc == 0 ? "true" : "false", target, rc);
+            out->append_str(buf);
+        } else if (strcmp(hub_cmd, "tap") == 0) {
+            int x = 0, y = 0;
+            if (!json_get_int(req, "x", &x) || !json_get_int(req, "y", &y)) {
+                format_error(out, "tap requires integer x and y");
+                return;
+            }
+            char cmd[128];
+            snprintf(cmd, sizeof(cmd), "input tap %d %d >/dev/null 2>&1", x, y);
+            int rc = system(cmd);
+            char buf[160];
+            snprintf(buf, sizeof(buf), "{\"ok\":%s,\"_hub\":true,\"tap\":[%d,%d]}", rc == 0 ? "true" : "false", x, y);
+            out->append_str(buf);
+        } else if (strcmp(hub_cmd, "key") == 0) {
+            int code = 0;
+            if (!json_get_int(req, "code", &code)) {
+                format_error(out, "key requires integer code");
+                return;
+            }
+            char cmd[128];
+            snprintf(cmd, sizeof(cmd), "input keyevent %d >/dev/null 2>&1", code);
+            int rc = system(cmd);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"ok\":%s,\"_hub\":true,\"key\":%d}", rc == 0 ? "true" : "false", code);
+            out->append_str(buf);
+        } else if (strcmp(hub_cmd, "wait-node") == 0) {
+            handle_hub_wait_node(req, out);
+        } else if (strcmp(hub_cmd, "batch") == 0) {
+            handle_hub_batch(req, out, depth);
+        } else {
+            format_error(out, "Unknown hub command");
+        }
+        return;
+    }
+
+    char pkg[256];
+    if (!json_get_string(req, "pkg", pkg, sizeof(pkg))) {
+        if (!detect_foreground_pkg(pkg, sizeof(pkg))) {
+            format_error(out, "Missing pkg and could not detect foreground package");
+            return;
+        }
+    }
+    forward_to_app(pkg, req, rlen, out);
 }
 
 void handle_client(int client_fd) {
     struct timeval tv {};
-    tv.tv_sec = 8;
+    tv.tv_sec = 30;
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -342,86 +820,14 @@ void handle_client(int client_fd) {
         return;
     }
 
-    char hub_cmd[64];
-    if (json_get_string(req, "hub", hub_cmd, sizeof(hub_cmd))) {
-        if (strcmp(hub_cmd, "ping") == 0) {
-            char buf[256];
-            int n = snprintf(buf, sizeof(buf),
-                             "{\"ok\":true,\"_hub\":true,\"hub\":\"cli_anythingd\",\"version\":\"%s\",\"pid\":%d}\n",
-                             kVersion, static_cast<int>(getpid()));
-            write_all(client_fd, buf, static_cast<size_t>(n));
-        } else if (strcmp(hub_cmd, "sockets") == 0) {
-            handle_hub_sockets(client_fd);
-        } else {
-            send_json_error(client_fd, "Unknown hub command");
-        }
-        free(req);
-        return;
-    }
-
-    char pkg[256];
-    if (!json_get_string(req, "pkg", pkg, sizeof(pkg))) {
-        send_json_error(client_fd, "Missing pkg field in hub request");
-        free(req);
-        return;
-    }
-
-    // 1. Locate PID & auto-thaw if frozen by Android 17 / HyperOS / third-party freezer module
-    pid_t pid = find_pid_by_pkg(pkg);
-    FreezeGuard guard {};
-    if (pid > 1) {
-        thaw_process(pid, &guard);
-    }
-
-    // 2. Forward exact JSON line to target app's @cli_anything.<pkg>
-    char target_sock[300];
-    snprintf(target_sock, sizeof(target_sock), "cli_anything.%s", pkg);
-    int app_fd = connect_abstract(target_sock, 8);
-    if (app_fd < 0) {
-        refreeze_process(&guard);
-        char err[360];
-        snprintf(err, sizeof(err), "Cannot connect to @%s (pid=%d, ensure pkg is in scope.txt & restarted)",
-                 target_sock, static_cast<int>(pid));
-        send_json_error(client_fd, err);
-        free(req);
-        return;
-    }
-
-    // Ensure request ends with '\n'
-    bool sent = write_all(app_fd, req, static_cast<size_t>(rlen));
-    if (sent && req[rlen - 1] != '\n') {
-        sent = write_all(app_fd, "\n", 1);
-    }
+    StrBuf out;
+    out.init(1024);
+    dispatch_json(req, static_cast<size_t>(rlen), &out, 0);
     free(req);
 
-    char *resp = nullptr;
-    ssize_t resp_len = sent ? read_line_alloc(app_fd, &resp, kMaxRespBytes) : -1;
-    close(app_fd);
-
-    // 3. Immediately restore original frozen state so battery / tombstone is untouched!
-    refreeze_process(&guard);
-
-    if (resp_len <= 0 || !resp) {
-        if (resp) free(resp);
-        send_json_error(client_fd, "Target app closed connection or timed out");
-        return;
-    }
-
-    // Inject "_hub":true,"_thawed":true/false,"_thawMode":"..." cleanly before trailing '}'
-    while (resp_len > 0 && (resp[resp_len - 1] == '\n' || resp[resp_len - 1] == '\r' || resp[resp_len - 1] == ' ')) {
-        resp[--resp_len] = '\0';
-    }
-    if (resp_len > 2 && resp[resp_len - 1] == '}') {
-        char suffix[128];
-        int sn = snprintf(suffix, sizeof(suffix), ",\"_hub\":true,\"_thawed\":%s,\"_thawMode\":\"%s\"}\n",
-                          guard.thawed_any ? "true" : "false", guard.mode);
-        write_all(client_fd, resp, static_cast<size_t>(resp_len - 1));
-        write_all(client_fd, suffix, static_cast<size_t>(sn));
-    } else {
-        write_all(client_fd, resp, static_cast<size_t>(resp_len));
-        write_all(client_fd, "\n", 1);
-    }
-    free(resp);
+    out.append_ch('\n');
+    write_all(client_fd, out.data, out.len);
+    out.free_buf();
 }
 
 }  // namespace
@@ -445,7 +851,6 @@ int main(int argc, char **argv) {
     socklen_t slen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
 
     if (bind(srv, reinterpret_cast<struct sockaddr *>(&addr), slen) != 0) {
-        // Already running (singleton lock via abstract socket namespace)
         close(srv);
         return 0;
     }
@@ -455,7 +860,6 @@ int main(int argc, char **argv) {
     }
 
     if (!foreground) {
-        // Detach cleanly from parent session & stdio so service.sh / action.sh / adb su return immediately
         if (daemon(0, 0) != 0) {
             close(srv);
             return 1;

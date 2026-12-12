@@ -55,7 +55,7 @@ import android.os.Build;
 
 public class CliAnythingEngine {
     private static final String TAG = "CliAnything";
-    private static final String VERSION = "3.1.0";
+    private static final String VERSION = "3.2.0";
     private static final String BACKEND = "zygisk-inmemory-dex";
 
     private static final AtomicBoolean sArmed = new AtomicBoolean(false);
@@ -1240,7 +1240,13 @@ public class CliAnythingEngine {
         if (ref.startsWith("@s") || ref.startsWith("s")) {
             return performVirtualClick(resolveVirtualRef(req));
         }
-        return runOnUi(() -> {
+
+        final AtomicReference<View> fallbackRootRef = new AtomicReference<>();
+        final float[] fallbackXY = new float[2];
+        final int[] fallbackScreenXY = new int[2];
+        final String[] fallbackMeta = new String[3]; // matchedClass, clickedClass, clickedId
+
+        JSONObject firstPass = runOnUi(() -> {
             View v = resolveTargetView(a, req);
             if (v != null) {
                 View target = v;
@@ -1249,14 +1255,34 @@ public class CliAnythingEngine {
                 }
                 if (target == null || !target.isClickable()) target = v;
                 boolean performed = target.performClick();
-                JSONObject r = new JSONObject();
-                r.put("ok", true);
-                r.put("engine", "nativeView");
-                r.put("performed", performed);
-                r.put("matchedClass", v.getClass().getSimpleName());
-                r.put("clickedClass", target.getClass().getSimpleName());
-                r.put("clickedId", viewIdName(target));
-                return r;
+                if (performed) {
+                    JSONObject r = new JSONObject();
+                    r.put("ok", true);
+                    r.put("engine", "nativeView");
+                    r.put("performed", true);
+                    r.put("matchedClass", v.getClass().getSimpleName());
+                    r.put("clickedClass", target.getClass().getSimpleName());
+                    r.put("clickedId", viewIdName(target));
+                    return r;
+                }
+                // Custom onTouchEvent view (e.g. QQ sticker grid): stage in-process DOWN->UP touch fallback!
+                int[] vloc = new int[2];
+                v.getLocationOnScreen(vloc);
+                int cx = vloc[0] + v.getWidth() / 2;
+                int cy = vloc[1] + v.getHeight() / 2;
+                View root = v.getRootView();
+                if (root == null) root = a.getWindow().getDecorView();
+                int[] rloc = new int[2];
+                root.getLocationOnScreen(rloc);
+                fallbackRootRef.set(root);
+                fallbackXY[0] = cx - rloc[0];
+                fallbackXY[1] = cy - rloc[1];
+                fallbackScreenXY[0] = cx;
+                fallbackScreenXY[1] = cy;
+                fallbackMeta[0] = v.getClass().getSimpleName();
+                fallbackMeta[1] = target.getClass().getSimpleName();
+                fallbackMeta[2] = viewIdName(target);
+                return null;
             }
             // Fallback seamlessly to last Virtual Semantics refs (Flutter / Compose)!
             VirtualRef vr = resolveVirtualRef(req);
@@ -1265,6 +1291,36 @@ public class CliAnythingEngine {
             }
             throw new IllegalArgumentException("No matching visible View or Virtual Semantics node found");
         });
+
+        if (firstPass != null) return firstPass;
+
+        // Dispatch genuine async ACTION_DOWN -> 25ms -> ACTION_UP without blocking the main Looper
+        final View root = fallbackRootRef.get();
+        final long downTime = SystemClock.uptimeMillis();
+        runOnUi(() -> {
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, fallbackXY[0], fallbackXY[1], 0);
+            root.dispatchTouchEvent(down);
+            down.recycle();
+            return null;
+        });
+        Thread.sleep(25);
+        final long upTime = SystemClock.uptimeMillis();
+        boolean handled = runOnUi(() -> {
+            MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, fallbackXY[0], fallbackXY[1], 0);
+            boolean ok = root.dispatchTouchEvent(up);
+            up.recycle();
+            return ok;
+        });
+
+        JSONObject r = new JSONObject();
+        r.put("ok", true);
+        r.put("engine", "nativeTouchFallback");
+        r.put("performed", handled);
+        r.put("matchedClass", fallbackMeta[0]);
+        r.put("clickedClass", fallbackMeta[1]);
+        r.put("clickedId", fallbackMeta[2]);
+        r.put("tapXY", new JSONArray(fallbackScreenXY));
+        return r;
     }
 
     private JSONObject performVirtualClick(VirtualRef vr) throws Exception {

@@ -1,25 +1,25 @@
-# Android CLI-Anything (Zygisk Edition)
+# Android CLI-Anything (Zygisk Edition · v3.2.0)
 
-**Zero-Xposed, zero-APK, self-unmapping (`dlclose`) L3 Zygisk module** that turns any scoped Android app into a millisecond-latency, screenshot-free CLI over ADB abstract Unix sockets (`@cli_anything.<package>`).
+**Zero-Xposed, zero-MCP, zero-APK, self-unmapping (`dlclose`) L3 Zygisk module + On-Device Native `cli` & Auto-Thaw Batch Hub** that turns any scoped Android app into a millisecond-latency, screenshot-free CLI.
 
-Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatch**, and **Magisk** on Android 8.0 – Android 17 (API 26–37, `arm64-v8a`, 16 KB ELF page-aligned).
+Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatch**, and **Magisk** on Android 8.0 – Android 17 (API 26–37, `arm64-v8a` + `armeabi-v7a`, 16 KB ELF page-aligned).
 
 ---
 
-## Architecture Highlights
+## Architecture Highlights (v3.2.0)
 
-1. **Zero Xposed / Zero ART Hook / Zero Module APK**:
-   - Native `zygisk/arm64-v8a.so` (~15 KB, zero `libc++_shared.so`) checks exact process allowlist `/data/adb/cli_anything/scope.txt` via the Root Companion during `preAppSpecialize` and immediately closes the companion fd.
-   - Non-scoped processes and `system_server` immediately set `DLCLOSE_MODULE_LIBRARY` with zero footprint.
-   - Scoped apps load `/data/adb/cli_anything/engine.dex` purely in memory via Java-owned `ByteBuffer.wrap()` + `dalvik.system.InMemoryDexClassLoader`, launch a pure-Java daemon thread waiting for `ActivityThread.currentApplication()`, and **immediately self-unmap `arm64-v8a.so` via `DLCLOSE_MODULE_LIBRARY`** — leaving zero `.so` mappings, zero disk APK/DEX paths, and zero ART bytecode hooks.
-2. **3-in-1 In-Process Engines (`0.4 – 8 ms` in-process latency, 0 screenshots)**:
-   - **Native Android View Engine**: `tree`, `click` (auto clickable-ancestor traversal + `performClick()`), `type` (direct UTF-8/Chinese `EditText.setText()` without IME popups), `scroll`.
-   - **Flutter & Jetpack Compose Virtual Semantics Engine**: `semantics` (auto-wakes obfuscated Flutter `AccessibilityChannel` / `AccessibilityNodeProvider` without Accessibility Services or Portal), `click --ref @sN`, `type --ref @sN`.
-   - **WebView Built-in Playwright JS Engine**: `web-list`, `web-dom`, `web-eval`, `web-click`, `web-type` via live `evaluateJavascript()`.
-   - **Live Introspection**: `status`, `prefs`, `reflect` (fields/methods/call), `activity`, `back`.
-3. **Hot-Reload After First Reboot**:
-   - Only the initial Zygisk module install requires 1 reboot.
-   - Adding/removing scoped packages (`/data/adb/cli_anything/scope.txt`) or upgrading `/data/adb/cli_anything/engine.dex` takes effect on the next app restart with **zero phone reboots**.
+1. **Zero Xposed / Zero ART Hook / Zero Module APK / Instant Self-`dlclose`**:
+   - Native `zygisk/arm64-v8a.so` (11.5 KB) & `zygisk/armeabi-v7a.so` (8.9 KB) — zero `libc++_shared.so`, 16 KB aligned.
+   - Checks exact process allowlist `/data/adb/cli_anything/scope.txt` via Root Companion during `preAppSpecialize`, loads `/data/adb/cli_anything/engine.dex` purely in memory via Java-owned `ByteBuffer.wrap()` + `InMemoryDexClassLoader`, and **immediately self-unmaps via `DLCLOSE_MODULE_LIBRARY`** (`CLEAN_MAPS | CLEAN_FD | CLEAN_THREADS`).
+2. **100% On-Device Auto-Thaw Orchestration Hub (`bin/cli_anythingd`) + Native Client (`bin/cli`)**:
+   - `bin/cli_anythingd` (~24 KB pure C++, `libc.so` only, started by `service.sh`, self-daemonizing) listens on a single abstract socket `@cli_anything_hub`.
+   - **Multi-Freezer Auto-Thaw**: transparently handles **cgroup v2** (`cgroup.freeze`, process & parent UID), **cgroup v1 freezer**, and **`SIGSTOP`** tombstones — instantly thaws in `< 1 ms`, forwards the RPC, and restores the exact original frozen state right after (0% extra battery drain, 0 screen disturbance!).
+   - **Single-Call Multi-Step `batch` & `wait-node`**: execute `launch` → `wait-node` → `click` → `type` → `tree` pipelines directly inside the phone via `bin/cli` (9.5 KB) with zero PC Python and zero `adb forward`!
+3. **3-in-1 In-Process Engines (`0.3 – 8 ms`, 0 screenshots)**:
+   - **Multi-Window Native View Engine**: reverse Z-order `WindowManagerGlobal.mViews` (penetrates `Dialog` / `BottomSheet` / `PopupWindow`), `click` (with automatic async `ACTION_DOWN -> UP` touch fallback when `performClick()` returns `false`), `long-click`, `type`, `scroll`, `swipe`.
+   - **R8-Proof Flutter & Jetpack Compose Semantics Engine**: zero-Hidden-API `flutterSemanticsTree` + `AndroidComposeView.semanticsOwner` traversal (zero Accessibility Service / Portal required).
+   - **Universal WebView JS Engine**: supports system `WebView`, Tencent X5 (`com.tencent.smtt.sdk.WebView` via `Proxy.newProxyInstance`), UC WebView, plus recursive **Shadow DOM & same-origin `iframe`** penetration (`web-list`, `web-dom`, `web-eval`, `web-click`, `web-type`).
+   - **Live Introspection**: `status`, `prefs`, `reflect` (`activity` / `app` / `@vN` / class name), `activity`, `back`.
 
 ---
 
@@ -31,45 +31,41 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
 python scripts/build.py
 ```
 
-Outputs:
-- `dist/cli_anything_zygisk-v3.0.0.zip` — flashable in SukiSU / KernelSU / Magisk / APatch
-- `dist/engine.dex` — hot-pushable DEX engine
-
 ### 2. Flash & Activate
 
-1. Flash `cli_anything_zygisk-v3.0.0.zip` in SukiSU / KernelSU / Magisk Manager (requires Zygisk Next / ReZygisk / Magisk Zygisk enabled).
-2. Reboot once.
+Flash `dist/cli_anything_zygisk-v3.2.0.zip` in SukiSU / KernelSU / Magisk / APatch Manager and reboot once. After first reboot, editing `scope.txt` or hot-pushing `engine.dex` needs **zero phone reboots**.
 
-### 3. Control Any Scoped App from PC
+### 3. Control Directly On-Device (No PC Python / No MCP Required!)
 
 ```bash
-# Manage scope without rebooting the phone
-python cli/phone.py scope list
-python cli/phone.py scope add com.follow.clash --restart
+# Direct native on-phone CLI (symlinked to /data/adb/ksu/bin/cli & /data/adb/cli_anything/cli)
+adb shell 'su -c "cli ping"'
+adb shell 'su -c "cli sockets"'
+adb shell 'su -c "cli scope add com.follow.clash"'
+adb shell 'su -c "cli sem com.follow.clash"'
+adb shell 'su -c "cli click com.follow.clash 启动"'
 
-# Check live sockets & auto-target foreground app (no --pkg needed!)
-python cli/phone.py sockets
-python cli/phone.py status
-python cli/phone.py tree
-python cli/phone.py semantics
-python cli/phone.py click --text "配置"
-python cli/phone.py web-dom
-
-# Hot-update engine.dex without rebooting
-python cli/phone.py hot-update dist/engine.dex
+# Execute a complete multi-step workflow in ONE call on-device:
+adb shell 'su -c "cli batch -"' <<'EOF'
+[
+  {"hub":"launch","target":"com.android.settings/.MainSettings"},
+  {"hub":"wait-node","pkg":"com.android.settings","filter":"蓝牙","timeoutMs":3000},
+  {"pkg":"com.android.settings","cmd":"click","hint":"搜索"},
+  {"hub":"sleep","ms":300},
+  {"pkg":"com.android.settings","cmd":"type","value":"蓝牙"}
+]
+EOF
 ```
+
+PC Python client (`cli/phone.py`) is also included for optional desktop workflows.
 
 ---
 
 ## Bootloop Recovery
 
-`preServerSpecialize` unconditionally calls `DLCLOSE_MODULE_LIBRARY` and never touches `system_server`. In the unlikely event of any module issue:
-- **Recovery / ADB**: create `/data/adb/modules/cli_anything_zygisk/disable` or remove `/data/adb/modules/cli_anything_zygisk/`.
-- **Magisk Safe Mode**: hold Volume Down during boot animation.
-
----
+`preServerSpecialize` unconditionally calls `DLCLOSE_MODULE_LIBRARY` and never touches `system_server`. To disable: create `/data/adb/modules/cli_anything_zygisk/disable` or remove `/data/adb/modules/cli_anything_zygisk/`.
 
 ## License
 
-- Module & Engine: MIT (`LICENSE`)
+- Module, Hub & Engine: MIT (`LICENSE`)
 - `native/include/zygisk.hpp`: 0BSD (John "topjohnwu" Wu)
