@@ -20,11 +20,21 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
    - **R8-Proof Flutter & Jetpack Compose Semantics Engine**: zero-Hidden-API `flutterSemanticsTree` + `AndroidComposeView.semanticsOwner` traversal (zero Accessibility Service / Portal required).
    - **Universal WebView JS Engine**: supports system `WebView`, Tencent X5 (`com.tencent.smtt.sdk.WebView` via `Proxy.newProxyInstance`), UC WebView, plus recursive **Shadow DOM & same-origin `iframe`** penetration (`web-list`, `web-dom`, `web-eval`, `web-click`, `web-type`).
    - **Live Introspection**: `status`, `prefs`, `reflect` (`activity` / `app` / `@vN` / class name), `activity`, `back`.
-4. **On-Device Stepless Dynamic KV Hexagon NPU Mobile-Agent (`bin/npu_steplessd` + `bin/mobile-agent`)**:
+4. **Optional On-Device Stepless Dynamic KV NPU Agent (`bin/npu_steplessd` + `bin/mobile-agent`)**:
    - **Zero-Reload Stepless FP16 KV Cache (`2K .. 128K`, `512`-token / `16 MB` steps)**: keeps `Qwen3.5-4B` weights permanently hot on Qualcomm Hexagon HTP NPU (`HTP0`, `no_host=true`) while dynamically resizing lossless FP16 KV cache in CPU RAM (`offload_kqv=false`) in **`59 ms – 1.5 s`** — zero model reload!
    - **3-Layer Exact Sizing**: real-time `< 0.5 ms` `llama_tokenize()` count + hysteresis hold/shrink window + automatic 60s idle release back to **`0 MB`** KV (and `59 ms` instant wake-up), plus mid-generation auto-expansion fuse for unlimited output.
    - **248K-Vocab Rejection-Sampling GBNF**: `0.01 ms/token` strict JSON Schema grammar enforcement + persistent idle-paused `ggml_threadpool` (0.0% idle CPU).
-   - **Canonical On-Device Base**: `/data/adb/cli_anything/npu/` (`models/qwen35-4b.gguf` + `llama/lib/`), with `mobile-agent`, `npu-start`, `npu-stop` auto-linked into `/data/adb/ksu/bin/`.
+
+---
+
+## Compatibility & Hardware Scope (Important)
+
+This repository has **two separate layers** with very different device requirements:
+
+| Component | Universal? | Requirements & Limits |
+| :--- | :---: | :--- |
+| **Core Zygisk CLI Bridge**<br>(`zygisk/*.so`, `engine.dex`, `bin/cli_anythingd`, `bin/cli`) | **✅ Universal** | Any rooted `arm64-v8a` Android 8.0–17 device (Snapdragon / MediaTek / Exynos / Tensor / Kirin) with Magisk / KernelSU / SukiSU / APatch + Zygisk. Works out-of-the-box with zero external files. |
+| **Optional NPU Mobile-Agent**<br>(`bin/npu_steplessd`, `bin/mobile-agent`, `bin/npu-start`) | **⚠️ Hardware-Specific (Optional)** | **NOT universal — targeted at high-RAM Qualcomm Snapdragon flagships:**<br>• **SoC / NPU**: Requires **Qualcomm Hexagon HTP v73–v85** (`libcdsprpc.so`, tested on **Snapdragon 8 Gen 3 / HTP v75**). Non-Snapdragon SoCs (MediaTek / Kirin / Exynos / Tensor) do **not** have Hexagon HTP and can only run CPU fallback (`-dev none`).<br>• **RAM**: Recommended **16 GB – 24 GB RAM** (`offload_kqv=false` places up to 4 GiB FP16 KV cache in system RAM).<br>• **Model Size & Architecture**: Tuned for **`Qwen3.5-4B` (`Q4_K_XL`, ~2.70 GiB)** so weights fit inside Hexagon's ~4 GiB 32-bit FastRPC IOVA ceiling; `9B+` models exceed single-HTP IOVA. ChatML prompt format (`<\|im_start\|>` + `<think>\n\n</think>\n`) assumes Qwen3 / Qwen3.5.<br>• **Bring Your Own Runtime & Weights**: The module ZIP does **not** bundle GGUF weights or Snapdragon `llama.cpp` shared libraries (`libllama.so`, `libggml-hexagon.so`, `libggml-htp-v*.so`). Place them under `/data/adb/cli_anything/npu/models/qwen35-4b.gguf` and `/data/adb/cli_anything/npu/llama/lib/` if you want the local NPU agent; skipping them does **not** affect the core Zygisk CLI.<br>• **Known Upstream Constraints**: Do **not** use `GPUOpenCL` or `q8_0` KV quantization on Qwen3.5 + Hexagon HTP (causes corrupted outputs); lossless FP16 KV ceiling on HTP0 is **`128K`** (`131,072`, auto `ubatch=256` above 64K). |
 
 ---
 

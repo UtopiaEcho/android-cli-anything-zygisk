@@ -15,6 +15,7 @@ case "$INIT_CTX" in ''|*[!0-9]*) INIT_CTX=2048 ;; esac
 [ "$INIT_CTX" -gt 131072 ] && INIT_CTX=131072
 
 IDLE_SEC="${2:-60}"
+NPU_DEV="${NPU_DEV:-HTP0}"
 mkdir -p "$NPU_DIR/models"
 
 if [ -f "$PIDF" ] && kill -0 "$(head -n 1 "$PIDF" 2>/dev/null)" 2>/dev/null; then
@@ -46,7 +47,7 @@ export ADSP_LIBRARY_PATH="$LLAMA_DIR/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;
   setsid "$BIN" \
     -m "$MODEL" \
     --backend-dir "$LLAMA_DIR/lib" \
-    -dev HTP0 -ngl 99 -t 6 \
+    -dev "$NPU_DEV" -ngl 99 -t 6 \
     --init-ctx "$INIT_CTX" \
     --idle-sec "$IDLE_SEC" \
     --host 127.0.0.1 --port 8080 &
