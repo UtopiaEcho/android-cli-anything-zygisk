@@ -490,9 +490,11 @@ struct SteplessEngine {
     std::string mmproj_path;
     std::string backend_dir;
     std::string device_name = "HTP0";
+    std::string vision_device = "CPU"; // "CPU", "GPUOpenCL", "HTP0", or "auto"
     int n_threads = 6;
     int n_gpu_layers = 99;
     int idle_release_sec = 60;
+    int image_min_tokens = -1;
     int image_max_tokens = 384;
 
     llama_model   *model = nullptr;
@@ -730,8 +732,26 @@ struct SteplessEngine {
         double t0 = now_us();
         mtmd_helper_log_set(quiet_log_cb, nullptr);
         mtmd_context_params mp = mtmd_context_params_default();
-        mp.use_gpu          = false; // Keep ViT on 6-core CPU so Hexagon HTP0 4GB IOVA stays 100% free!
+        if (vision_device == "CPU" || vision_device == "cpu" || vision_device == "none") {
+            mp.use_gpu = false;
+            mp.device  = nullptr;
+        } else if (vision_device == "auto") {
+            mp.use_gpu = true;
+            mp.device  = nullptr;
+        } else {
+            ggml_backend_dev_t vdev = ggml_backend_dev_by_name(vision_device.c_str());
+            if (vdev) {
+                mp.use_gpu = true;
+                mp.device  = vdev;
+            } else {
+                fprintf(stderr, "[steplessd] WARN: vision device '%s' not found, falling back to CPU\n",
+                        vision_device.c_str());
+                mp.use_gpu = false;
+                mp.device  = nullptr;
+            }
+        }
         mp.n_threads        = n_threads;
+        if (image_min_tokens > 0) mp.image_min_tokens = image_min_tokens;
         mp.image_max_tokens = image_max_tokens;
         mp.warmup           = false;
         mp.print_timings    = false;
@@ -742,8 +762,9 @@ struct SteplessEngine {
             return false;
         }
         vision_loaded.store(true);
-        fprintf(stderr, "[steplessd] Vision mmproj loaded on CPU (%dT, max_img_tok=%d) in %.1f ms | RSS=%.1f MB\n",
-                n_threads, image_max_tokens, (now_us() - t0) / 1000.0, read_rss_mb());
+        fprintf(stderr, "[steplessd] Vision mmproj loaded on %s (%dT, img_tok=%d..%d) in %.1f ms | RSS=%.1f MB\n",
+                mp.use_gpu ? (mp.device ? ggml_backend_dev_name(mp.device) : "AUTO_GPU") : "CPU",
+                n_threads, image_min_tokens, image_max_tokens, (now_us() - t0) / 1000.0, read_rss_mb());
         fflush(stderr);
         return true;
     }
@@ -1329,7 +1350,7 @@ void handle_client(int cfd, SteplessEngine &eng) {
         snprintf(out, sizeof(out),
                  "{\"default_generation_settings\":{\"n_ctx\":%u,\"max_ctx\":%u},"
                  "\"stepless\":{\"enabled\":true,\"device\":\"%s\",\"weights_loaded\":%s,"
-                 "\"vision_available\":%s,\"vision_loaded\":%s,\"image_max_tokens\":%d,"
+                 "\"vision_available\":%s,\"vision_loaded\":%s,\"vision_device\":\"%s\",\"image_max_tokens\":%d,"
                  "\"model_load_ms\":%.1f,\"cur_ctx\":%u,\"min_ctx\":%u,\"max_ctx\":%u,"
                  "\"step_tokens\":%u,\"kv_mb\":%.1f,\"rss_mb\":%.1f,"
                  "\"resizes\":%llu,\"last_resize_ms\":%.1f,\"requests\":%llu,"
@@ -1337,7 +1358,7 @@ void handle_client(int cfd, SteplessEngine &eng) {
                  c > 0 ? c : kMaxCtx, kMaxCtx,
                  eng.device_name.c_str(), eng.ready.load() ? "true" : "false",
                  vis_avail ? "true" : "false", eng.vision_loaded.load() ? "true" : "false",
-                 eng.image_max_tokens,
+                 eng.vision_device.c_str(), eng.image_max_tokens,
                  eng.model_load_ms, c, kMinCtx, kMaxCtx, kStepTokens,
                  c * 32.0 / 1024.0, read_rss_mb(),
                  static_cast<unsigned long long>(eng.total_resizes.load()),
@@ -1454,6 +1475,8 @@ int main(int argc, char **argv) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) eng.model_path = argv[++i];
         else if (a == "--mmproj" && i + 1 < argc) eng.mmproj_path = argv[++i];
+        else if (a == "--vision-dev" && i + 1 < argc) eng.vision_device = argv[++i];
+        else if (a == "--image-min-tokens" && i + 1 < argc) eng.image_min_tokens = atoi(argv[++i]);
         else if (a == "--image-max-tokens" && i + 1 < argc) eng.image_max_tokens = atoi(argv[++i]);
         else if (a == "--backend-dir" && i + 1 < argc) eng.backend_dir = argv[++i];
         else if ((a == "-dev" || a == "--device") && i + 1 < argc) eng.device_name = argv[++i];
