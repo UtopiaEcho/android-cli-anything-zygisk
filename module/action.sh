@@ -9,7 +9,15 @@ if [ -f "$SCOPE_FILE" ]; then
 fi
 
 SOCK_CNT=$(grep -c '@cli_anything\.' /proc/net/unix 2>/dev/null || echo 0)
+HUB_OK="stopped"
+if grep -q '@cli_anything_hub' /proc/net/unix 2>/dev/null; then
+    HUB_OK="running"
+elif [ -x "$MODDIR/bin/cli_anythingd" ]; then
+    "$MODDIR/bin/cli_anythingd" </dev/null >/dev/null 2>&1 &
+    HUB_OK="restarted"
+fi
+
 DEX_OK="missing"
 [ -f "$DEX_FILE" ] && DEX_OK="ready"
 
-echo "CLI-Anything v3: dex=$DEX_OK | scope=$SCOPE_CNT | active_sockets=$SOCK_CNT"
+echo "CLI-Anything v3.1: hub=$HUB_OK | dex=$DEX_OK | scope=$SCOPE_CNT | sockets=$SOCK_CNT"

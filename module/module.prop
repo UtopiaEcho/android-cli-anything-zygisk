@@ -1,6 +1,6 @@
 id=cli_anything_zygisk
 name=Android CLI-Anything (Zygisk)
-version=v3.0.0
-versionCode=300
+version=v3.1.0
+versionCode=310
 author=UtopiaEcho
-description=Stealth L3 Zygisk in-memory DEX 3-in-1 Android CLI bridge (Native View + Flutter/Compose Semantics + WebView JS) with zero Xposed, zero module APK, and instant self-dlclose. Requires Zygisk / ZygiskNext / ReZygisk.
+description=Stealth L3 Zygisk in-memory DEX 3-in-1 Android CLI bridge (Multi-Window View + R8 Flutter/Compose Semantics + X5/ShadowDOM WebView JS + Auto-Thaw Root Hub) with zero Xposed, zero APK, and instant self-dlclose.

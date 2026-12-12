@@ -2,8 +2,8 @@
 SKIPUNZIP=0
 
 ui_print "========================================="
-ui_print "  Android CLI-Anything (Zygisk v3.0.0)"
-ui_print "  Zero-Xposed · In-Memory DEX · Self-dlclose"
+ui_print "  Android CLI-Anything (Zygisk v3.1.0)"
+ui_print "  Zero-Xposed · Auto-Thaw Hub · Self-dlclose"
 ui_print "========================================="
 
 if [ "$KSU" = "true" ]; then
@@ -21,7 +21,7 @@ if [ "$API" -lt 26 ]; then
 fi
 
 if [ "$ARCH" != "arm64" ]; then
-    abort "! Currently only arm64-v8a devices are supported (detected: $ARCH)"
+    abort "! Currently only arm64 devices (with optional 32-bit app support) are supported (detected: $ARCH)"
 fi
 
 # Deploy hot-reloadable runtime directory (/data/adb/cli_anything)
@@ -51,15 +51,17 @@ else
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-if [ -f "$MODPATH/zygisk/arm64-v8a.so" ]; then
-    set_perm "$MODPATH/zygisk/arm64-v8a.so" 0 0 0755
-fi
-if [ -f "$MODPATH/action.sh" ]; then
-    set_perm "$MODPATH/action.sh" 0 0 0755
-fi
-if [ -f "$MODPATH/uninstall.sh" ]; then
-    set_perm "$MODPATH/uninstall.sh" 0 0 0755
-fi
+for binf in \
+    "$MODPATH/zygisk/arm64-v8a.so" \
+    "$MODPATH/zygisk/armeabi-v7a.so" \
+    "$MODPATH/bin/cli_anythingd" \
+    "$MODPATH/service.sh" \
+    "$MODPATH/action.sh" \
+    "$MODPATH/uninstall.sh"; do
+    if [ -f "$binf" ]; then
+        set_perm "$binf" 0 0 0755
+    fi
+done
 
-ui_print "- Done! Reboot once to activate Zygisk module."
+ui_print "- Done! Reboot once to activate Zygisk module & auto-thaw hub."
 ui_print "- After first reboot, editing scope.txt or engine.dex requires NO reboot."

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Android CLI-Anything Unified PC Client (v3.0.0 · Zygisk In-Memory DEX Edition)
+Android CLI-Anything Unified PC Client (v3.1.0 · Zygisk + Auto-Thaw Hub Edition)
 
 Highlights:
-  - Zero-Xposed, zero-Portal, zero-screenshot millisecond control over ADB abstract sockets
-  - Auto-detects ADB device (-s optional) & active foreground app package (--pkg optional)
-  - 3-in-1 Engines: Native View + Flutter/Compose Virtual Semantics + WebView Built-in Playwright JS
+  - Single-port @cli_anything_hub routing with on-device cgroup v2/v1/SIGSTOP instant auto-thaw & refreeze
+  - Transparent fallback to direct @cli_anything.<pkg> if hub daemon is not running
+  - Auto-detects ADB device (-s optional) & active foreground app package (-p optional)
+  - 3-in-1 Engines: Multi-Window Native View + R8 Flutter/Compose Semantics + X5/ShadowDOM WebView JS
   - Hot-reload Zygisk scope & engine.dex management without rebooting the phone
 """
 import argparse
@@ -15,11 +16,11 @@ import os
 import re
 import socket
 import subprocess
-import sys
 import time
 
 SCOPE_PATH = "/data/adb/cli_anything/scope.txt"
 DEX_PATH = "/data/adb/cli_anything/engine.dex"
+HUB_PORT = 19099
 
 
 def run_adb(serial, args, check=True):
@@ -68,9 +69,7 @@ def port_for_pkg(pkg: str) -> int:
     return 19100 + (h % 800)
 
 
-def send_rpc(serial: str, pkg: str, payload: dict) -> dict:
-    port = port_for_pkg(pkg)
-    run_adb(serial, ["forward", f"tcp:{port}", f"localabstract:cli_anything.{pkg}"])
+def raw_socket_rpc(port: int, payload: dict) -> dict:
     t0 = time.perf_counter()
     with socket.create_connection(("127.0.0.1", port), timeout=8.0) as s:
         s.settimeout(8.0)
@@ -83,13 +82,35 @@ def send_rpc(serial: str, pkg: str, payload: dict) -> dict:
             buf += chunk
     rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     if not buf:
-        raise RuntimeError(
-            f"Empty response from @cli_anything.{pkg}. "
-            f"Ensure `{pkg}` is in {SCOPE_PATH} and has been restarted."
-        )
+        raise ConnectionError("Empty response from socket")
     resp = json.loads(buf.decode("utf-8"))
     resp["_rttMs"] = rtt_ms
     return resp
+
+
+def send_hub_raw(serial: str, payload: dict) -> dict:
+    run_adb(serial, ["forward", f"tcp:{HUB_PORT}", "localabstract:cli_anything_hub"])
+    return raw_socket_rpc(HUB_PORT, payload)
+
+
+def send_rpc(serial: str, pkg: str, payload: dict, direct: bool = False) -> dict:
+    if not direct:
+        hub_req = dict(payload)
+        hub_req["pkg"] = pkg
+        try:
+            return send_hub_raw(serial, hub_req)
+        except (OSError, ConnectionError, RuntimeError):
+            pass
+
+    port = port_for_pkg(pkg)
+    run_adb(serial, ["forward", f"tcp:{port}", f"localabstract:cli_anything.{pkg}"])
+    try:
+        return raw_socket_rpc(port, payload)
+    except Exception as e:
+        raise RuntimeError(
+            f"RPC to @cli_anything.{pkg} failed ({e}). "
+            f"Ensure `{pkg}` is in {SCOPE_PATH} and has been restarted."
+        ) from e
 
 
 def su_shell(serial: str, cmd: str) -> str:
@@ -131,7 +152,14 @@ def handle_scope(serial: str, args):
     print(json.dumps({"ok": True, "action": args.action, "pkg": target, "restarted": restarted}, ensure_ascii=False, indent=2))
 
 
-def handle_sockets(serial: str):
+def handle_sockets(serial: str, direct: bool = False):
+    if not direct:
+        try:
+            resp = send_hub_raw(serial, {"hub": "sockets"})
+            print(json.dumps(resp, ensure_ascii=False, indent=2))
+            return
+        except Exception:
+            pass
     out = su_shell(serial, "grep @cli_anything. /proc/net/unix 2>/dev/null || true")
     socks = sorted(set(re.findall(r"@cli_anything\.[a-zA-Z0-9._:]+", out)))
     print(json.dumps({"ok": True, "sockets": socks}, ensure_ascii=False, indent=2))
@@ -146,12 +174,15 @@ def handle_hot_update(serial: str, dex_file: str):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Android CLI-Anything Unified PC Client v3.0.0 (Zygisk)")
+    p = argparse.ArgumentParser(description="Android CLI-Anything Unified PC Client v3.1.0 (Zygisk + Auto-Thaw Hub)")
     p.add_argument("-s", "--serial", default=None, help="ADB device serial (auto-detected if omitted)")
     p.add_argument("-p", "--pkg", default=None, help="Target package name (auto-detects foreground app if omitted)")
+    p.add_argument("--direct", action="store_true", help="Bypass @cli_anything_hub and connect directly to @cli_anything.<pkg>")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # Zygisk management subcommands (zero phone reboot!)
+    # Hub & Zygisk management subcommands (zero phone reboot!)
+    sub.add_parser("hub-ping", help="Ping on-device cli_anythingd auto-thaw root hub")
+
     pscope = sub.add_parser("scope", help="Hot-manage /data/adb/cli_anything/scope.txt (no reboot)")
     pscope.add_argument("action", choices=["list", "add", "remove"])
     pscope.add_argument("target_pkg", nargs="?", default="")
@@ -181,6 +212,13 @@ def main():
     pc.add_argument("--hint", default="")
     pc.add_argument("--desc", default="")
 
+    plc = sub.add_parser("long-click")
+    plc.add_argument("--ref", default="")
+    plc.add_argument("--id", default="")
+    plc.add_argument("--text", default="")
+    plc.add_argument("--hint", default="")
+    plc.add_argument("--desc", default="")
+
     py = sub.add_parser("type")
     py.add_argument("value")
     py.add_argument("--ref", default="")
@@ -191,6 +229,14 @@ def main():
     psc = sub.add_parser("scroll")
     psc.add_argument("direction", choices=["forward", "backward", "down", "up", "left", "right"], default="forward", nargs="?")
     psc.add_argument("--ref", default="")
+
+    psw = sub.add_parser("swipe", help="Dispatch synthetic touch drag inside top window")
+    psw.add_argument("x1", type=float)
+    psw.add_argument("y1", type=float)
+    psw.add_argument("x2", type=float)
+    psw.add_argument("y2", type=float)
+    psw.add_argument("--steps", type=int, default=12)
+    psw.add_argument("--duration", type=int, default=220)
 
     sub.add_parser("web-list")
 
@@ -234,11 +280,14 @@ def main():
     args = p.parse_args()
     serial = resolve_serial(args.serial)
 
+    if args.cmd == "hub-ping":
+        print(json.dumps(send_hub_raw(serial, {"hub": "ping"}), ensure_ascii=False, indent=2))
+        return
     if args.cmd == "scope":
         handle_scope(serial, args)
         return
     if args.cmd == "sockets":
-        handle_sockets(serial)
+        handle_sockets(serial, direct=args.direct)
         return
     if args.cmd == "hot-update":
         handle_hot_update(serial, args.dex_file)
@@ -250,12 +299,14 @@ def main():
         req.update({"all": args.all, "filter": args.filter})
     elif args.cmd == "semantics":
         req.update({"filter": args.filter, "wake": not args.no_wake})
-    elif args.cmd == "click":
+    elif args.cmd in ("click", "long-click"):
         req.update({"ref": args.ref, "id": args.id, "text": args.text, "hint": args.hint, "desc": args.desc})
     elif args.cmd == "type":
         req.update({"ref": args.ref, "id": args.id, "hint": args.hint, "value": args.value, "clear": not args.append})
     elif args.cmd == "scroll":
         req.update({"direction": args.direction, "ref": args.ref})
+    elif args.cmd == "swipe":
+        req.update({"x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2, "steps": args.steps, "durationMs": args.duration})
     elif args.cmd == "web-dom":
         req.update({"index": args.index, "filter": args.filter})
     elif args.cmd == "web-eval":
@@ -271,7 +322,7 @@ def main():
     elif args.cmd == "activity":
         req.update({"action": args.action, "className": args.className, "intentAction": args.intentAction, "uri": args.uri})
 
-    resp = send_rpc(serial, pkg, req)
+    resp = send_rpc(serial, pkg, req, direct=args.direct)
     print(json.dumps(resp, ensure_ascii=False, indent=2))
 
 

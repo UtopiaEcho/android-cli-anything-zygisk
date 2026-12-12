@@ -44,6 +44,8 @@ jobs:
             dist/cli_anything_zygisk-*.zip
             dist/engine.dex
             dist/arm64-v8a.so
+            dist/armeabi-v7a.so
+            dist/cli_anythingd
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')

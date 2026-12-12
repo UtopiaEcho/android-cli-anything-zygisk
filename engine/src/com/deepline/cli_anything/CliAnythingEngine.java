@@ -13,7 +13,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -34,8 +36,10 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -51,7 +55,7 @@ import android.os.Build;
 
 public class CliAnythingEngine {
     private static final String TAG = "CliAnything";
-    private static final String VERSION = "3.0.0";
+    private static final String VERSION = "3.1.0";
     private static final String BACKEND = "zygisk-inmemory-dex";
 
     private static final AtomicBoolean sArmed = new AtomicBoolean(false);
@@ -102,7 +106,7 @@ public class CliAnythingEngine {
         final CliAnythingEngine engine = new CliAnythingEngine(pkgName);
         sInstance = engine;
 
-        Thread watcher = new Thread(() -> engine.waitAndAttach(), "CliAnythingInit");
+        Thread watcher = new Thread(() -> engine.waitAndAttach(), "Binder:io_init");
         watcher.setDaemon(true);
         watcher.start();
     }
@@ -237,7 +241,7 @@ public class CliAnythingEngine {
                     try { server.close(); } catch (Throwable ignored) {}
                 }
             }
-        }, "CliAnythingBridge");
+        }, "AsyncTask #io");
         t.setDaemon(true);
         t.start();
     }
@@ -308,10 +312,14 @@ public class CliAnythingEngine {
                 return cmdSemantics(req.optString("filter", ""), req.optBoolean("wake", true));
             case "click":
                 return cmdClick(req);
+            case "long-click":
+                return cmdLongClick(req);
             case "type":
                 return cmdType(req);
             case "scroll":
                 return cmdScroll(req);
+            case "swipe":
+                return cmdSwipe(req);
             case "web-list":
                 return cmdWebList();
             case "web-eval":
@@ -355,7 +363,12 @@ public class CliAnythingEngine {
             r.put("activity", a.getClass().getName());
             CharSequence title = a.getTitle();
             r.put("title", title != null ? title.toString() : "");
-            JSONObject engines = runOnUi(() -> detectEngines(a.getWindow().getDecorView()));
+            JSONObject engines = runOnUi(() -> {
+                List<View> roots = getAllRootViews(a);
+                JSONObject eng = detectEngines(roots);
+                eng.put("windows", roots.size());
+                return eng;
+            });
             r.put("engines", engines);
         } else {
             r.put("activity", JSONObject.NULL);
@@ -363,9 +376,52 @@ public class CliAnythingEngine {
         return r;
     }
 
-    private JSONObject detectEngines(View root) throws Exception {
+    /**
+     * Collect all visible top-level windows in this process (Dialogs, BottomSheets, PopupWindows,
+     * floating menus + Activity DecorView) via WindowManagerGlobal.mViews in reverse Z-order
+     * (topmost popup window first!).
+     */
+    private List<View> getAllRootViews(Activity fallback) {
+        List<View> roots = new ArrayList<>();
+        Set<Integer> seen = new HashSet<>();
+        try {
+            Class<?> wmgClass = Class.forName("android.view.WindowManagerGlobal");
+            Method getInst = wmgClass.getDeclaredMethod("getInstance");
+            getInst.setAccessible(true);
+            Object wmg = getInst.invoke(null);
+            if (wmg != null) {
+                Field fViews = wmgClass.getDeclaredField("mViews");
+                fViews.setAccessible(true);
+                Object viewsObj = fViews.get(wmg);
+                if (viewsObj instanceof List) {
+                    List<?> list = (List<?>) viewsObj;
+                    // Reverse Z-order so topmost Dialog/PopupWindow is scanned first
+                    for (int i = list.size() - 1; i >= 0; i--) {
+                        Object item = list.get(i);
+                        if (item instanceof View) {
+                            View v = (View) item;
+                            if (v.getVisibility() == View.VISIBLE && v.isAttachedToWindow()) {
+                                if (seen.add(System.identityHashCode(v))) {
+                                    roots.add(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (fallback != null && fallback.getWindow() != null) {
+            View dv = fallback.getWindow().getDecorView();
+            if (dv != null && seen.add(System.identityHashCode(dv))) {
+                roots.add(dv);
+            }
+        }
+        return roots;
+    }
+
+    private JSONObject detectEngines(List<View> roots) throws Exception {
         int[] counts = new int[3]; // [flutter, compose, webview]
-        scanEngines(root, counts);
+        for (View r : roots) scanEngines(r, counts);
         JSONObject o = new JSONObject();
         o.put("nativeView", true);
         o.put("flutterViews", counts[0]);
@@ -411,14 +467,24 @@ public class CliAnythingEngine {
         Activity a = requireActivity();
         String flt = filter == null ? "" : filter.toLowerCase();
         return runOnUi(() -> {
-            View root = a.getWindow().getDecorView();
+            List<View> roots = getAllRootViews(a);
             List<WeakReference<View>> refs = new ArrayList<>();
             JSONArray nodes = new JSONArray();
-            walkView(root, includeAll, flt, refs, nodes);
+            boolean multiWin = roots.size() > 1;
+            for (int w = 0; w < roots.size(); w++) {
+                int before = nodes.length();
+                walkView(roots.get(w), includeAll, flt, refs, nodes);
+                if (multiWin) {
+                    for (int j = before; j < nodes.length(); j++) {
+                        nodes.getJSONObject(j).put("win", w);
+                    }
+                }
+            }
             mLastViewRefs = refs;
             JSONObject r = new JSONObject();
             r.put("ok", true);
             r.put("activity", a.getClass().getName());
+            r.put("windows", roots.size());
             r.put("count", nodes.length());
             r.put("nodes", nodes);
             return r;
@@ -669,10 +735,10 @@ public class CliAnythingEngine {
         Activity a = requireActivity();
         String flt = filter == null ? "" : filter.toLowerCase();
 
-        // First pass: check if Flutter needs wake-up
+        // First pass: check if Flutter needs wake-up across all windows
         boolean wokeFlutter = runOnUi(() -> {
             List<View> hosts = new ArrayList<>();
-            collectVirtualHosts(a.getWindow().getDecorView(), hosts);
+            for (View rv : getAllRootViews(a)) collectVirtualHosts(rv, hosts);
             boolean didWake = false;
             for (View h : hosts) {
                 if (wake) {
@@ -693,7 +759,7 @@ public class CliAnythingEngine {
 
         return runOnUi(() -> {
             List<View> hosts = new ArrayList<>();
-            collectVirtualHosts(a.getWindow().getDecorView(), hosts);
+            for (View rv : getAllRootViews(a)) collectVirtualHosts(rv, hosts);
             List<VirtualRef> refs = new ArrayList<>();
             JSONArray out = new JSONArray();
             JSONArray hostInfo = new JSONArray();
@@ -704,15 +770,22 @@ public class CliAnythingEngine {
                 hi.put("hostClass", h.getClass().getSimpleName());
                 hi.put("hasProvider", provider != null);
                 int before = out.length();
+                int extracted = 0;
 
                 if (provider != null) {
-                    int extracted = 0;
                     // Path A: Direct Flutter SemanticsNode tree (100% R8-proof & Hidden-API-free!)
                     extracted = extractFlutterSemanticsTree(h, provider, flt, refs, out);
                     if (extracted > 0) {
                         hi.put("method", "flutterSemanticsTree");
                     }
-                    // Path B: Universal AccessibilityNodeProvider traversal (Jetpack Compose, custom views, or fallback)
+                    // Path B: Direct Jetpack Compose SemanticsOwner traversal (100% Hidden-API-free!)
+                    if (extracted == 0) {
+                        extracted = extractComposeSemanticsTree(h, flt, refs, out);
+                        if (extracted > 0) {
+                            hi.put("method", "composeSemanticsOwner");
+                        }
+                    }
+                    // Path C: Universal AccessibilityNodeProvider traversal fallback
                     if (extracted == 0) {
                         Set<Integer> visited = new HashSet<>();
                         walkProviderNode(h, provider, AccessibilityNodeProvider.HOST_VIEW_ID, flt, refs, out, visited, 0);
@@ -720,6 +793,11 @@ public class CliAnythingEngine {
                             walkProviderNode(h, provider, 0, flt, refs, out, visited, 0);
                         }
                         hi.put("method", "AccessibilityNodeProvider");
+                    }
+                } else {
+                    extracted = extractComposeSemanticsTree(h, flt, refs, out);
+                    if (extracted > 0) {
+                        hi.put("method", "composeSemanticsOwner");
                     }
                 }
                 hi.put("nodesFound", out.length() - before);
@@ -809,6 +887,163 @@ public class CliAnythingEngine {
             }
         }
         return added;
+    }
+
+    /**
+     * Zero-Hidden-API Jetpack Compose SemanticsOwner direct traversal.
+     * Works on Android 14-17 without Xposed by reading SemanticsOwner -> root SemanticsNode -> children.
+     */
+    private int extractComposeSemanticsTree(View host, String flt, List<VirtualRef> refs, JSONArray out) {
+        try {
+            Object owner = null;
+            try {
+                Method m = host.getClass().getMethod("getSemanticsOwner");
+                owner = m.invoke(host);
+            } catch (Throwable ignored) {}
+            if (owner == null) {
+                Class<?> cur = host.getClass();
+                int d = 0;
+                while (cur != null && cur != Object.class && d < 4 && owner == null) {
+                    for (Field f : cur.getDeclaredFields()) {
+                        if (f.getType().getName().contains("SemanticsOwner")) {
+                            f.setAccessible(true);
+                            owner = f.get(host);
+                            break;
+                        }
+                    }
+                    cur = cur.getSuperclass();
+                    d++;
+                }
+            }
+            if (owner == null) return 0;
+
+            Object rootNode = null;
+            for (String mname : new String[]{"getUnmergedRootSemanticsNode", "getRootSemanticsNode"}) {
+                try {
+                    Method m = owner.getClass().getMethod(mname);
+                    rootNode = m.invoke(owner);
+                    if (rootNode != null) break;
+                } catch (Throwable ignored) {}
+            }
+            if (rootNode == null) return 0;
+
+            int[] added = new int[]{0};
+            Set<Integer> visited = new HashSet<>();
+            walkComposeNode(host, rootNode, flt, refs, out, visited, added, 0);
+            return added[0];
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private void walkComposeNode(View host, Object node, String flt, List<VirtualRef> refs, JSONArray out,
+                                 Set<Integer> visited, int[] added, int depth) {
+        if (node == null || depth > 40) return;
+        try {
+            int vid = -1;
+            try {
+                Object idObj = node.getClass().getMethod("getId").invoke(node);
+                if (idObj instanceof Integer) vid = (Integer) idObj;
+            } catch (Throwable ignored) {}
+            if (vid < 0 || !visited.add(vid)) return;
+
+            String text = "";
+            String desc = "";
+            String hint = "";
+            boolean clickable = false;
+            boolean editable = false;
+            boolean scrollable = false;
+
+            Object cfg = null;
+            try { cfg = node.getClass().getMethod("getConfig").invoke(node); } catch (Throwable ignored) {}
+            if (cfg instanceof Iterable) {
+                for (Object entry : (Iterable<?>) cfg) {
+                    if (!(entry instanceof Map.Entry)) continue;
+                    Object k = ((Map.Entry<?, ?>) entry).getKey();
+                    Object v = ((Map.Entry<?, ?>) entry).getValue();
+                    String kname = k != null ? k.toString() : "";
+                    if (k != null) {
+                        try {
+                            Object n = k.getClass().getMethod("getName").invoke(k);
+                            if (n != null) kname = n.toString();
+                        } catch (Throwable ignored) {}
+                    }
+                    if ("Text".equals(kname) && v instanceof List) {
+                        StringBuilder sb = new StringBuilder();
+                        for (Object item : (List<?>) v) {
+                            if (sb.length() > 0) sb.append(" ");
+                            sb.append(String.valueOf(item));
+                        }
+                        text = sb.toString().trim();
+                    } else if ("ContentDescription".equals(kname) && v instanceof List) {
+                        StringBuilder sb = new StringBuilder();
+                        for (Object item : (List<?>) v) {
+                            if (sb.length() > 0) sb.append(" ");
+                            sb.append(String.valueOf(item));
+                        }
+                        desc = sb.toString().trim();
+                    } else if ("EditableText".equals(kname) && v != null) {
+                        editable = true;
+                        if (text.isEmpty()) text = String.valueOf(v).trim();
+                    } else if ("StateDescription".equals(kname) && v != null) {
+                        hint = String.valueOf(v).trim();
+                    } else if ("OnClick".equals(kname)) {
+                        clickable = true;
+                    } else if ("SetText".equals(kname)) {
+                        editable = true;
+                    } else if ("ScrollBy".equals(kname) || "VerticalScrollAxisRange".equals(kname) || "HorizontalScrollAxisRange".equals(kname)) {
+                        scrollable = true;
+                    }
+                }
+            }
+
+            int[] b = new int[]{0, 0, 0, 0};
+            try {
+                Object rectObj = node.getClass().getMethod("getBoundsInWindow").invoke(node);
+                if (rectObj != null) {
+                    float l = ((Number) rectObj.getClass().getMethod("getLeft").invoke(rectObj)).floatValue();
+                    float t = ((Number) rectObj.getClass().getMethod("getTop").invoke(rectObj)).floatValue();
+                    float r = ((Number) rectObj.getClass().getMethod("getRight").invoke(rectObj)).floatValue();
+                    float bt = ((Number) rectObj.getClass().getMethod("getBottom").invoke(rectObj)).floatValue();
+                    b = new int[]{Math.round(l), Math.round(t), Math.round(r), Math.round(bt)};
+                }
+            } catch (Throwable ignored) {}
+
+            boolean interesting = !text.isEmpty() || !desc.isEmpty() || !hint.isEmpty() || editable || clickable;
+            if (interesting && (b[2] > b[0] && b[3] > b[1])) {
+                String hay = (text + " " + desc + " " + hint).toLowerCase();
+                if (flt.isEmpty() || hay.contains(flt)) {
+                    int idx = refs.size() + 1;
+                    refs.add(new VirtualRef(host, vid, text, desc, hint, clickable, editable, b));
+                    JSONObject o = new JSONObject();
+                    o.put("ref", "@s" + idx);
+                    o.put("vid", vid);
+                    o.put("cls", "ComposeNode");
+                    if (!text.isEmpty()) o.put("text", text.length() > 160 ? text.substring(0, 160) : text);
+                    if (!desc.isEmpty()) o.put("desc", desc.length() > 160 ? desc.substring(0, 160) : desc);
+                    if (!hint.isEmpty()) o.put("hint", hint);
+                    if (clickable) o.put("clickable", true);
+                    if (editable) o.put("editable", true);
+                    if (scrollable) o.put("scrollable", true);
+                    o.put("bounds", new JSONArray(b));
+                    out.put(o);
+                    added[0]++;
+                }
+            }
+
+            Object childrenObj = null;
+            for (String cm : new String[]{"getChildren", "getReplacedChildren$ui_release"}) {
+                try {
+                    childrenObj = node.getClass().getMethod(cm).invoke(node);
+                    if (childrenObj instanceof List) break;
+                } catch (Throwable ignored) {}
+            }
+            if (childrenObj instanceof List) {
+                for (Object ch : (List<?>) childrenObj) {
+                    walkComposeNode(host, ch, flt, refs, out, visited, added, depth + 1);
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void walkProviderNode(View host, AccessibilityNodeProvider provider, int vid, String flt,
@@ -962,7 +1197,11 @@ public class CliAnythingEngine {
         String hintQ = req.optString("hint", "").trim();
         String descQ = req.optString("desc", "").trim();
         boolean wantEditable = req.optBoolean("editableOnly", false);
-        return findViewRecursive(a.getWindow().getDecorView(), idQ, textQ, hintQ, descQ, wantEditable);
+        for (View rv : getAllRootViews(a)) {
+            View hit = findViewRecursive(rv, idQ, textQ, hintQ, descQ, wantEditable);
+            if (hit != null) return hit;
+        }
+        return null;
     }
 
     private View findViewRecursive(View v, String idQ, String textQ, String hintQ, String descQ, boolean wantEditable) {
@@ -1049,6 +1288,117 @@ public class CliAnythingEngine {
         return r;
     }
 
+    private JSONObject cmdLongClick(JSONObject req) throws Exception {
+        Activity a = requireActivity();
+        String ref = req.optString("ref", "").trim();
+        if (ref.startsWith("@s") || ref.startsWith("s")) {
+            VirtualRef vr = resolveVirtualRef(req);
+            return runOnUi(() -> performVirtualLongClickOnUi(vr));
+        }
+        return runOnUi(() -> {
+            View v = resolveTargetView(a, req);
+            if (v != null) {
+                View target = v;
+                while (target != null && !target.isLongClickable() && target.getParent() instanceof View) {
+                    target = (View) target.getParent();
+                }
+                if (target == null || !target.isLongClickable()) target = v;
+                boolean performed = target.performLongClick();
+                JSONObject r = new JSONObject();
+                r.put("ok", true);
+                r.put("engine", "nativeView");
+                r.put("performed", performed);
+                r.put("clickedClass", target.getClass().getSimpleName());
+                r.put("clickedId", viewIdName(target));
+                return r;
+            }
+            VirtualRef vr = resolveVirtualRef(req);
+            if (vr != null) return performVirtualLongClickOnUi(vr);
+            throw new IllegalArgumentException("No matching visible View or Virtual Semantics node found");
+        });
+    }
+
+    private JSONObject performVirtualLongClickOnUi(VirtualRef vr) throws Exception {
+        View host = vr.hostView.get();
+        if (host == null || !host.isAttachedToWindow()) {
+            throw new IllegalStateException("Virtual host view detached (re-run `semantics`)");
+        }
+        AccessibilityNodeProvider p = host.getAccessibilityNodeProvider();
+        if (p == null) throw new IllegalStateException("Host view has no AccessibilityNodeProvider");
+        boolean performed = p.performAction(vr.virtualId, AccessibilityNodeInfo.ACTION_LONG_CLICK, null);
+        JSONObject r = new JSONObject();
+        r.put("ok", true);
+        r.put("engine", "virtualSemantics");
+        r.put("performed", performed);
+        r.put("vid", vr.virtualId);
+        r.put("label", !vr.desc.isEmpty() ? vr.desc : vr.text);
+        return r;
+    }
+
+    /**
+     * In-process synthetic touch gesture (DOWN -> interpolated MOVE -> UP) dispatched directly
+     * into the topmost window DecorView. Useful for sliders, carousels, and pull-to-refresh.
+     */
+    private JSONObject cmdSwipe(JSONObject req) throws Exception {
+        Activity a = requireActivity();
+        float x1 = (float) req.optDouble("x1", 500);
+        float y1 = (float) req.optDouble("y1", 1500);
+        float x2 = (float) req.optDouble("x2", 500);
+        float y2 = (float) req.optDouble("y2", 500);
+        int steps = Math.max(2, Math.min(40, req.optInt("steps", 12)));
+        int durationMs = Math.max(40, Math.min(2000, req.optInt("durationMs", 220)));
+
+        final View targetRoot = runOnUi(() -> {
+            List<View> roots = getAllRootViews(a);
+            return roots.isEmpty() ? a.getWindow().getDecorView() : roots.get(0);
+        });
+        final int[] loc = new int[2];
+        runOnUi(() -> { targetRoot.getLocationOnScreen(loc); return null; });
+        final float rx1 = x1 - loc[0];
+        final float ry1 = y1 - loc[1];
+        final float rx2 = x2 - loc[0];
+        final float ry2 = y2 - loc[1];
+
+        long downTime = SystemClock.uptimeMillis();
+        runOnUi(() -> {
+            MotionEvent ev = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, rx1, ry1, 0);
+            targetRoot.dispatchTouchEvent(ev);
+            ev.recycle();
+            return null;
+        });
+
+        long stepSleep = Math.max(5L, durationMs / steps);
+        for (int i = 1; i <= steps; i++) {
+            Thread.sleep(stepSleep);
+            final float frac = (float) i / (float) steps;
+            final float cx = rx1 + (rx2 - rx1) * frac;
+            final float cy = ry1 + (ry2 - ry1) * frac;
+            final long now = SystemClock.uptimeMillis();
+            runOnUi(() -> {
+                MotionEvent ev = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
+                targetRoot.dispatchTouchEvent(ev);
+                ev.recycle();
+                return null;
+            });
+        }
+
+        final long upTime = SystemClock.uptimeMillis();
+        runOnUi(() -> {
+            MotionEvent ev = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, rx2, ry2, 0);
+            targetRoot.dispatchTouchEvent(ev);
+            ev.recycle();
+            return null;
+        });
+
+        JSONObject r = new JSONObject();
+        r.put("ok", true);
+        r.put("engine", "touchDispatch");
+        r.put("from", new JSONArray(new int[]{Math.round(x1), Math.round(y1)}));
+        r.put("to", new JSONArray(new int[]{Math.round(x2), Math.round(y2)}));
+        r.put("steps", steps);
+        return r;
+    }
+
     private JSONObject cmdType(JSONObject req) throws Exception {
         Activity a = requireActivity();
         String value = req.optString("value", "");
@@ -1122,8 +1472,12 @@ public class CliAnythingEngine {
                 r.put("direction", dir);
                 return r;
             }
-            // Scroll first scrollable native View or virtual node
-            View sc = findScrollableView(a.getWindow().getDecorView());
+            // Scroll first scrollable native View across all visible windows (topmost popup first)
+            View sc = null;
+            for (View rv : getAllRootViews(a)) {
+                sc = findScrollableView(rv);
+                if (sc != null) break;
+            }
             if (sc != null) {
                 int dy = (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ? 700 : -700;
                 sc.scrollBy(0, dy);
@@ -1151,18 +1505,22 @@ public class CliAnythingEngine {
     }
 
     // =========================================================================
-    // ENGINE 3: WebView JS Bridge (Built-in Playwright for Android WebViews!)
+    // ENGINE 3: Universal WebView JS Bridge (System WebView + Tencent X5 / UC + Shadow DOM / iframe!)
     // =========================================================================
+    private Method findEvalJsMethod(Class<?> cls) {
+        for (Method m : cls.getMethods()) {
+            if (!"evaluateJavascript".equals(m.getName())) continue;
+            Class<?>[] pts = m.getParameterTypes();
+            if (pts.length == 2 && pts[0] == String.class && pts[1].isInterface()) {
+                return m;
+            }
+        }
+        return null;
+    }
+
     private boolean isWebViewLike(View v) {
         if (v instanceof WebView) return true;
-        String cn = v.getClass().getName();
-        if (cn.contains("WebView")) {
-            try {
-                v.getClass().getMethod("evaluateJavascript", String.class, ValueCallback.class);
-                return true;
-            } catch (Throwable ignored) {}
-        }
-        return false;
+        return findEvalJsMethod(v.getClass()) != null;
     }
 
     private void collectWebViews(View v, List<View> out) {
@@ -1178,13 +1536,15 @@ public class CliAnythingEngine {
         Activity a = requireActivity();
         return runOnUi(() -> {
             List<View> wvs = new ArrayList<>();
-            collectWebViews(a.getWindow().getDecorView(), wvs);
+            for (View rv : getAllRootViews(a)) collectWebViews(rv, wvs);
             JSONArray arr = new JSONArray();
             for (int i = 0; i < wvs.size(); i++) {
                 View wv = wvs.get(i);
                 JSONObject o = new JSONObject();
                 o.put("index", i);
                 o.put("cls", wv.getClass().getName());
+                o.put("engine", (wv instanceof WebView) ? "androidWebView"
+                        : (wv.getClass().getName().contains("smtt") ? "tencentX5" : "customWebView"));
                 o.put("id", viewIdName(wv));
                 int[] loc = new int[2];
                 wv.getLocationOnScreen(loc);
@@ -1217,20 +1577,46 @@ public class CliAnythingEngine {
         new Handler(Looper.getMainLooper()).post(() -> {
             try {
                 List<View> wvs = new ArrayList<>();
-                collectWebViews(a.getWindow().getDecorView(), wvs);
+                for (View rv : getAllRootViews(a)) collectWebViews(rv, wvs);
                 if (index < 0 || index >= wvs.size()) {
                     throw new IllegalArgumentException("WebView index " + index + " not found (total=" + wvs.size() + ")");
                 }
                 View wv = wvs.get(index);
-                ValueCallback<String> cb = val -> {
-                    resRef.set(val);
-                    latch.countDown();
-                };
                 if (wv instanceof WebView) {
-                    ((WebView) wv).evaluateJavascript(js, cb);
+                    ((WebView) wv).evaluateJavascript(js, val -> {
+                        resRef.set(val);
+                        latch.countDown();
+                    });
                 } else {
-                    Method evalM = wv.getClass().getMethod("evaluateJavascript", String.class, ValueCallback.class);
-                    evalM.invoke(wv, js, cb);
+                    Method evalM = findEvalJsMethod(wv.getClass());
+                    if (evalM == null) {
+                        throw new NoSuchMethodException("No evaluateJavascript(String, Callback) on " + wv.getClass().getName());
+                    }
+                    Class<?> cbIface = evalM.getParameterTypes()[1];
+                    Object cbObj;
+                    if (cbIface == ValueCallback.class) {
+                        cbObj = (ValueCallback<String>) val -> {
+                            resRef.set(val);
+                            latch.countDown();
+                        };
+                    } else {
+                        // Dynamic Proxy seamlessly adapts Tencent X5 (com.tencent.smtt.sdk.ValueCallback), UC, etc.!
+                        cbObj = Proxy.newProxyInstance(
+                                cbIface.getClassLoader(),
+                                new Class<?>[]{cbIface},
+                                new InvocationHandler() {
+                                    @Override
+                                    public Object invoke(Object proxy, Method method, Object[] args) {
+                                        if ("onReceiveValue".equals(method.getName()) && args != null && args.length > 0) {
+                                            resRef.set(args[0] != null ? String.valueOf(args[0]) : null);
+                                            latch.countDown();
+                                        }
+                                        return null;
+                                    }
+                                }
+                        );
+                    }
+                    evalM.invoke(wv, js, cbObj);
                 }
             } catch (Throwable t) {
                 errRef.set(t);
@@ -1275,11 +1661,27 @@ public class CliAnythingEngine {
         return r;
     }
 
+    private static final String JS_DEEP_ROOTS_HELPER =
+            "function __roots(r,d){"
+            + "var out=[r]; if(d>4) return out;"
+            + "try{"
+            + "  var all=r.querySelectorAll('*');"
+            + "  for(var i=0;i<all.length;i++){"
+            + "    var el=all[i];"
+            + "    if(el.shadowRoot) out=out.concat(__roots(el.shadowRoot,d+1));"
+            + "    if(el.tagName==='IFRAME'){try{if(el.contentDocument) out=out.concat(__roots(el.contentDocument,d+1));}catch(e){}}"
+            + "  }"
+            + "}catch(e){}"
+            + "return out;}"
+            + "function __qsa(s){var rs=__roots(document,0),res=[];for(var i=0;i<rs.length;i++){try{res=res.concat(Array.from(rs[i].querySelectorAll(s)));}catch(e){}}return res;}"
+            + "function __qs(s){var rs=__roots(document,0);for(var i=0;i<rs.length;i++){try{var f=rs[i].querySelector(s);if(f)return f;}catch(e){}}return null;}";
+
     private JSONObject cmdWebDom(int index, String filter) throws Exception {
         String fltJson = JSONObject.quote(filter == null ? "" : filter.toLowerCase());
         String js = "(function(){"
+                + JS_DEEP_ROOTS_HELPER
                 + "var flt=" + fltJson + ";"
-                + "var els=document.querySelectorAll('a,button,input,textarea,select,[role=\"button\"],[role=\"link\"],[role=\"textbox\"],[contenteditable=\"true\"]');"
+                + "var els=__qsa('a,button,input,textarea,select,[role=\"button\"],[role=\"link\"],[role=\"textbox\"],[contenteditable=\"true\"]');"
                 + "var out=[]; var n=0;"
                 + "function sel(el){"
                 + "  if(el.id) return '#'+CSS.escape(el.id);"
@@ -1322,10 +1724,11 @@ public class CliAnythingEngine {
         String selQ = JSONObject.quote(selector == null ? "" : selector);
         String txtQ = JSONObject.quote(text == null ? "" : text.toLowerCase());
         String js = "(function(){"
+                + JS_DEEP_ROOTS_HELPER
                 + "var el=null; var sel=" + selQ + "; var txt=" + txtQ + ";"
-                + "if(sel) el=document.querySelector(sel);"
+                + "if(sel) el=__qs(sel);"
                 + "if(!el && txt){"
-                + "  var all=document.querySelectorAll('a,button,input,span,div,[role=\"button\"]');"
+                + "  var all=__qsa('a,button,input,span,div,[role=\"button\"]');"
                 + "  for(var i=0;i<all.length;i++){"
                 + "    var r=all[i].getBoundingClientRect(); if(r.width<=0||r.height<=0) continue;"
                 + "    var t=(all[i].innerText||all[i].getAttribute('aria-label')||'').trim().toLowerCase();"
@@ -1344,10 +1747,11 @@ public class CliAnythingEngine {
         String phQ = JSONObject.quote(placeholder == null ? "" : placeholder.toLowerCase());
         String valQ = JSONObject.quote(value == null ? "" : value);
         String js = "(function(){"
+                + JS_DEEP_ROOTS_HELPER
                 + "var el=null; var sel=" + selQ + "; var ph=" + phQ + "; var val=" + valQ + ";"
-                + "if(sel) el=document.querySelector(sel);"
+                + "if(sel) el=__qs(sel);"
                 + "if(!el && ph){"
-                + "  var ins=document.querySelectorAll('input,textarea');"
+                + "  var ins=__qsa('input,textarea');"
                 + "  for(var i=0;i<ins.length;i++){"
                 + "    var p=((ins[i].placeholder||'')+' '+(ins[i].getAttribute('aria-label')||'')+' '+(ins[i].name||'')).toLowerCase();"
                 + "    if(p.indexOf(ph)>=0){ el=ins[i]; break; }"
@@ -1404,6 +1808,15 @@ public class CliAnythingEngine {
         if ("app".equalsIgnoreCase(target) || "application".equalsIgnoreCase(target)) {
             if (mApp == null) throw new IllegalStateException("Application not attached");
             return mApp;
+        }
+        if (target.startsWith("@v")) {
+            int idx = Integer.parseInt(target.substring(2)) - 1;
+            List<WeakReference<View>> refs = mLastViewRefs;
+            if (idx >= 0 && idx < refs.size()) {
+                View v = refs.get(idx).get();
+                if (v != null) return v;
+            }
+            throw new IllegalArgumentException("View ref expired or out of range: " + target);
         }
         ClassLoader cl = mApp != null ? mApp.getClassLoader() : getClass().getClassLoader();
         return Class.forName(target, false, cl);
