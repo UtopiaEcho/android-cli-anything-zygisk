@@ -18,7 +18,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DIST = os.path.join(ROOT, "dist")
-VERSION = "v3.4.0"
+VERSION = "v3.5.0"
 MODID = "cli_anything_zygisk"
 IS_WIN = platform.system() == "Windows"
 
@@ -281,7 +281,7 @@ def build_npu_steplessd(ndk_bin, llama_sdk):
         "-I", os.path.join(llama_sdk, "include"),
         os.path.join(ROOT, "native", "src", "npu_steplessd.cpp"),
         "-L", os.path.join(llama_sdk, "lib"),
-        "-lllama", "-lggml", "-lggml-base", "-lggml-cpu",
+        "-lllama", "-lmtmd", "-lggml", "-lggml-base", "-lggml-cpu",
         "-static-libstdc++", "-pthread",
         "-Wl,-z,max-page-size=16384",
         "-Wl,-rpath,/data/adb/cli_anything/npu/llama/lib",

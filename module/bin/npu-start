@@ -5,6 +5,8 @@ MODDIR="/data/adb/modules/cli_anything_zygisk"
 NPU_DIR="/data/adb/cli_anything/npu"
 LLAMA_DIR="$NPU_DIR/llama"
 MODEL="${NPU_MODEL:-$NPU_DIR/models/qwen35-4b.gguf}"
+MMPROJ="${NPU_MMPROJ:-$NPU_DIR/models/mmproj-qwen35-4b-f16.gguf}"
+IMG_MAX_TOK="${NPU_IMAGE_MAX_TOKENS:-384}"
 BIN="$MODDIR/bin/npu_steplessd"
 LOG="$NPU_DIR/server.log"
 PIDF="$NPU_DIR/server.pid"
@@ -46,6 +48,8 @@ export ADSP_LIBRARY_PATH="$LLAMA_DIR/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;
   exec </dev/null >"$LOG" 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
   setsid "$BIN" \
     -m "$MODEL" \
+    --mmproj "$MMPROJ" \
+    --image-max-tokens "$IMG_MAX_TOK" \
     --backend-dir "$LLAMA_DIR/lib" \
     -dev "$NPU_DEV" -ngl 99 -t 6 \
     --init-ctx "$INIT_CTX" \

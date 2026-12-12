@@ -1384,3 +1384,145 @@ static void handle_hub_cdp(const char *req, StrBuf *out) {
     out->append_ch('}');
     ws_resp.free_buf();
 }
+
+// ============================================================================
+// #3: Ultra-Fast RAW Screen Capture -> Downsampled 24-bit BMP (~60-85 ms)
+// Zero PNG/H.264 compression overhead; directly readable by libmtmd/stb_image.
+// ============================================================================
+static void handle_hub_cap(const char *req, StrBuf *out) {
+    char out_path[256]{};
+    if (!json_get_string(req, "path", out_path, sizeof(out_path))) {
+        snprintf(out_path, sizeof(out_path), "/data/local/tmp/cli_cap.bmp");
+    }
+    int max_dim = 960; // default max long-edge px (fast for VLM & CV while keeping text sharp)
+    json_get_int(req, "maxDim", &max_dim);
+    if (max_dim < 160) max_dim = 160;
+    if (max_dim > 3200) max_dim = 3200;
+
+    struct timeval t0 {}, t1 {};
+    gettimeofday(&t0, nullptr);
+
+    FILE *fp = popen("screencap 2>/dev/null", "r");
+    if (!fp) {
+        format_error(out, "cap: failed to invoke screencap");
+        return;
+    }
+
+    uint32_t hdr[4]{};
+    if (fread(hdr, 4, 3, fp) != 3) {
+        pclose(fp);
+        format_error(out, "cap: failed to read screencap RAW header");
+        return;
+    }
+    uint32_t w = hdr[0];
+    uint32_t h = hdr[1];
+    uint32_t fmt = hdr[2];
+    if (w < 64 || w > 8192 || h < 64 || h > 8192) {
+        pclose(fp);
+        format_error(out, "cap: invalid screencap RAW dimensions");
+        return;
+    }
+
+    // Android 10+ screencap writes a 4th uint32 (colorspace); detect by peeking/reading remaining bytes
+    size_t pixel_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    uint8_t *raw_buf = static_cast<uint8_t *>(malloc(pixel_bytes + 16));
+    if (!raw_buf) {
+        pclose(fp);
+        format_error(out, "cap: OOM allocating RAW buffer");
+        return;
+    }
+    size_t got = 0;
+    while (got < pixel_bytes + 4) {
+        size_t n = fread(raw_buf + got, 1, (pixel_bytes + 4) - got, fp);
+        if (n == 0) break;
+        got += n;
+    }
+    pclose(fp);
+
+    if (got < pixel_bytes) {
+        free(raw_buf);
+        format_error(out, "cap: truncated screencap RAW stream");
+        return;
+    }
+    const uint8_t *rgba = (got >= pixel_bytes + 4) ? (raw_buf + 4) : raw_buf;
+
+    uint32_t long_edge = (w > h) ? w : h;
+    uint32_t dw = w, dh = h;
+    if (long_edge > static_cast<uint32_t>(max_dim)) {
+        dw = (w * static_cast<uint32_t>(max_dim)) / long_edge;
+        dh = (h * static_cast<uint32_t>(max_dim)) / long_edge;
+        if (dw < 16) dw = 16;
+        if (dh < 16) dh = 16;
+    }
+
+    // Write standard 24-bit bottom-up BMP (universally supported by stb_image/libmtmd/PIL/Android)
+    uint32_t row_stride = ((dw * 3u) + 3u) & ~3u;
+    uint32_t img_size = row_stride * dh;
+    uint32_t file_size = 54u + img_size;
+
+    uint8_t bmp_hdr[54]{};
+    bmp_hdr[0] = 'B'; bmp_hdr[1] = 'M';
+    memcpy(bmp_hdr + 2, &file_size, 4);
+    uint32_t px_off = 54;
+    memcpy(bmp_hdr + 10, &px_off, 4);
+    uint32_t dib_sz = 40;
+    memcpy(bmp_hdr + 14, &dib_sz, 4);
+    int32_t bw = static_cast<int32_t>(dw);
+    int32_t bh = static_cast<int32_t>(dh); // positive biHeight = standard bottom-up BMP
+    uint16_t planes = 1, bpp = 24;
+    memcpy(bmp_hdr + 18, &bw, 4);
+    memcpy(bmp_hdr + 22, &bh, 4);
+    memcpy(bmp_hdr + 26, &planes, 2);
+    memcpy(bmp_hdr + 28, &bpp, 2);
+    memcpy(bmp_hdr + 34, &img_size, 4);
+
+    uint8_t *out_pixels = static_cast<uint8_t *>(malloc(img_size));
+    if (!out_pixels) {
+        free(raw_buf);
+        format_error(out, "cap: OOM allocating BMP buffer");
+        return;
+    }
+    memset(out_pixels, 0, img_size);
+
+    for (uint32_t y = 0; y < dh; ++y) {
+        uint32_t sy = (y * h) / dh;
+        const uint8_t *src_row = rgba + static_cast<size_t>(sy) * w * 4u;
+        uint8_t *dst_row = out_pixels + static_cast<size_t>(dh - 1u - y) * row_stride;
+        for (uint32_t x = 0; x < dw; ++x) {
+            uint32_t sx = (x * w) / dw;
+            const uint8_t *px = src_row + sx * 4u;
+            // BMP stores BGR
+            dst_row[x * 3 + 0] = px[2];
+            dst_row[x * 3 + 1] = px[1];
+            dst_row[x * 3 + 2] = px[0];
+        }
+    }
+    free(raw_buf);
+
+    int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (ofd < 0) {
+        free(out_pixels);
+        format_error(out, "cap: cannot open output path for writing");
+        return;
+    }
+    bool w_ok = write_all(ofd, bmp_hdr, 54) && write_all(ofd, out_pixels, img_size);
+    close(ofd);
+    free(out_pixels);
+    if (!w_ok) {
+        format_error(out, "cap: failed writing BMP output");
+        return;
+    }
+
+    gettimeofday(&t1, nullptr);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_usec - t0.tv_usec) / 1000L;
+
+    char resp[512];
+    snprintf(resp, sizeof(resp),
+             "{\"ok\":true,\"_hub\":true,\"path\":");
+    out->append_str(resp);
+    append_json_escaped_cstr(out, out_path);
+    snprintf(resp, sizeof(resp),
+             ",\"srcWidth\":%u,\"srcHeight\":%u,\"width\":%u,\"height\":%u,\"format\":%u,\"bytes\":%u,\"capMs\":%ld}",
+             w, h, dw, dh, fmt, file_size, elapsed_ms);
+    out->append_str(resp);
+}

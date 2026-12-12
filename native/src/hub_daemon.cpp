@@ -17,7 +17,7 @@ namespace {
 
 constexpr const char *kHubSocketName = "cli_anything_hub";
 constexpr const char *kScopePath = "/data/adb/cli_anything/scope.txt";
-constexpr const char *kVersion = "3.4.0";
+constexpr const char *kVersion = "3.5.0";
 constexpr size_t kMaxReqBytes = 256 * 1024;
 constexpr size_t kMaxRespBytes = 2 * 1024 * 1024;
 
@@ -815,6 +815,8 @@ void dispatch_json(const char *req, size_t rlen, StrBuf *out, int depth) {
             handle_hub_uclick(req, out);
         } else if (strcmp(hub_cmd, "cdp") == 0) {
             handle_hub_cdp(req, out);
+        } else if (strcmp(hub_cmd, "cap") == 0) {
+            handle_hub_cap(req, out);
         } else {
             format_error(out, "Unknown hub command");
         }

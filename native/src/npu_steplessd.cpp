@@ -36,6 +36,8 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 namespace {
 
@@ -433,14 +435,47 @@ std::string build_gbnf_from_response_format(const JVal *rf) {
 }
 
 // ============================================================================
-// Stepless Dynamic KV Engine (Weights Hot on HTP0, FP16 KV in RAM)
+// Stepless Dynamic KV + On-Demand Multimodal Vision Engine (HTP0 + libmtmd)
 // ============================================================================
+struct ImageInput {
+    std::string path;
+    std::vector<uint8_t> bytes;
+};
+
+static std::vector<uint8_t> base64_decode(const std::string &in) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        int8_t d = T[c];
+        if (d == -1) continue;
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
 struct InferResult {
     bool ok = false;
     std::string error;
     std::string content;
     std::string finish_reason = "stop";
     int prompt_tokens = 0;
+    int image_count = 0;
     int completion_tokens = 0;
     int prefix_reused = 0;
     double prompt_ms = 0.0;
@@ -452,17 +487,20 @@ struct InferResult {
 
 struct SteplessEngine {
     std::string model_path;
+    std::string mmproj_path;
     std::string backend_dir;
     std::string device_name = "HTP0";
     int n_threads = 6;
     int n_gpu_layers = 99;
     int idle_release_sec = 60;
+    int image_max_tokens = 384;
 
     llama_model   *model = nullptr;
     const llama_vocab *vocab = nullptr;
     llama_context *ctx = nullptr;
     llama_batch_ext *batch = nullptr;
     ggml_threadpool_t threadpool = nullptr;
+    mtmd_context *mctx = nullptr;
 
     std::mutex mu;
     std::vector<llama_token> cached_tokens;
@@ -470,6 +508,7 @@ struct SteplessEngine {
     // Telemetry (atomics for lock-free /health & /props)
     std::atomic<bool>     ready{false};
     std::atomic<bool>     busy{false};
+    std::atomic<bool>     vision_loaded{false};
     std::atomic<uint32_t> cur_ctx{0};
     std::atomic<uint64_t> total_requests{0};
     std::atomic<uint64_t> total_resizes{0};
@@ -682,7 +721,35 @@ struct SteplessEngine {
         return true;
     }
 
+    bool ensure_mmproj_locked(std::string &err_out) {
+        if (mctx) return true;
+        if (mmproj_path.empty() || access(mmproj_path.c_str(), R_OK) != 0) {
+            err_out = "mmproj not found at " + mmproj_path;
+            return false;
+        }
+        double t0 = now_us();
+        mtmd_helper_log_set(quiet_log_cb, nullptr);
+        mtmd_context_params mp = mtmd_context_params_default();
+        mp.use_gpu          = false; // Keep ViT on 6-core CPU so Hexagon HTP0 4GB IOVA stays 100% free!
+        mp.n_threads        = n_threads;
+        mp.image_max_tokens = image_max_tokens;
+        mp.warmup           = false;
+        mp.print_timings    = false;
+        mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mp);
+        if (!mctx || !mtmd_support_vision(mctx)) {
+            if (mctx) { mtmd_free(mctx); mctx = nullptr; }
+            err_out = "failed to initialize vision projector from " + mmproj_path;
+            return false;
+        }
+        vision_loaded.store(true);
+        fprintf(stderr, "[steplessd] Vision mmproj loaded on CPU (%dT, max_img_tok=%d) in %.1f ms | RSS=%.1f MB\n",
+                n_threads, image_max_tokens, (now_us() - t0) / 1000.0, read_rss_mb());
+        fflush(stderr);
+        return true;
+    }
+
     InferResult infer_chat(const std::string &prompt_text,
+                           const std::vector<ImageInput> &images,
                            const std::string &gbnf_grammar,
                            float temperature,
                            int max_tokens,         // <= 0 means unlimited
@@ -694,16 +761,66 @@ struct SteplessEngine {
         last_activity_ms.store(now_ms());
         total_requests.fetch_add(1);
 
-        // 1. Exact real-time tokenization (< 0.5 ms)
-        std::vector<llama_token> prompt_tokens = tokenize(prompt_text);
-        if (prompt_tokens.empty()) {
-            res.error = "empty prompt tokens";
-            busy.store(false);
-            return res;
+        const bool has_vision = !images.empty();
+        res.image_count = static_cast<int>(images.size());
+
+        std::vector<llama_token> prompt_tokens;
+        std::vector<mtmd_bitmap *> bitmaps;
+        mtmd_input_chunks *chunks = nullptr;
+        auto cleanup_vision = [&]() {
+            if (chunks) { mtmd_input_chunks_free(chunks); chunks = nullptr; }
+            for (auto *b : bitmaps) if (b) mtmd_bitmap_free(b);
+            bitmaps.clear();
+        };
+
+        uint32_t n_in = 0;
+        if (has_vision) {
+            if (!ensure_mmproj_locked(res.error)) {
+                busy.store(false);
+                return res;
+            }
+            mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+            for (const auto &img : images) {
+                mtmd_helper_bitmap_wrapper bw{nullptr, nullptr};
+                if (!img.path.empty()) {
+                    bw = mtmd_helper_bitmap_init_from_file(mctx, img.path.c_str(), false, opt);
+                } else if (!img.bytes.empty()) {
+                    bw = mtmd_helper_bitmap_init_from_buf(mctx, img.bytes.data(), img.bytes.size(), false, opt);
+                }
+                if (!bw.bitmap) {
+                    cleanup_vision();
+                    res.error = "failed to decode image input " + img.path;
+                    busy.store(false);
+                    return res;
+                }
+                bitmaps.push_back(bw.bitmap);
+            }
+
+            chunks = mtmd_input_chunks_init();
+            mtmd_input_text inp_txt{prompt_text.c_str(), prompt_text.size(), false, true};
+            std::vector<const mtmd_bitmap *> cbmps(bitmaps.begin(), bitmaps.end());
+            int32_t trc = mtmd_tokenize(mctx, chunks, &inp_txt, cbmps.data(), cbmps.size());
+            if (trc != 0) {
+                cleanup_vision();
+                res.error = "mtmd_tokenize failed rc=" + std::to_string(trc);
+                busy.store(false);
+                return res;
+            }
+            n_in = static_cast<uint32_t>(mtmd_helper_get_n_tokens(chunks));
+        } else {
+            // 1. Exact real-time tokenization (< 0.5 ms)
+            prompt_tokens = tokenize(prompt_text);
+            if (prompt_tokens.empty()) {
+                res.error = "empty prompt tokens";
+                busy.store(false);
+                return res;
+            }
+            n_in = static_cast<uint32_t>(prompt_tokens.size());
         }
-        uint32_t n_in = static_cast<uint32_t>(prompt_tokens.size());
+
         res.prompt_tokens = static_cast<int>(n_in);
         if (n_in + 64 > kMaxCtx) {
+            cleanup_vision();
             res.error = "prompt exceeds 128K Hexagon NPU lossless FP16 ceiling (" + std::to_string(n_in) + " tokens)";
             busy.store(false);
             return res;
@@ -729,12 +846,10 @@ struct SteplessEngine {
         uint32_t target_ctx = current;
 
         if (!ctx || current == 0) {
-            // Fresh allocation from 0 MB idle: allocate exact need_ctx
             need_rebuild = true;
             target_ctx = need_ctx;
             small_req_streak = 0;
         } else if (need_ctx > current) {
-            // Grow with +25% headroom to avoid resizing on every consecutive step
             need_rebuild = true;
             uint32_t grown = (min_ctx_hint > 0 && need_ctx == clamp_ctx(min_ctx_hint))
                                  ? need_ctx
@@ -742,7 +857,6 @@ struct SteplessEngine {
             target_ctx = std::max(need_ctx, grown);
             small_req_streak = 0;
         } else if (current > need_ctx + kShrinkGap) {
-            // Hysteresis shrink after kShrinkHits consecutive small requests
             ++small_req_streak;
             if (small_req_streak >= kShrinkHits) {
                 need_rebuild = true;
@@ -755,6 +869,7 @@ struct SteplessEngine {
 
         if (need_rebuild) {
             if (!rebuild_ctx_locked(target_ctx, resize_ms)) {
+                cleanup_vision();
                 res.error = "failed to allocate llama_context n_ctx=" + std::to_string(target_ctx);
                 busy.store(false);
                 return res;
@@ -763,29 +878,24 @@ struct SteplessEngine {
         res.resize_ms = resize_ms;
         res.n_ctx = cur_ctx.load();
 
-        // 3. Prefix KV reuse (gracefully falls back to full clear on hybrid recurrent layers)
-        size_t lcp = 0;
-        if (!need_rebuild && !cached_tokens.empty()) {
-            size_t lim = std::min(cached_tokens.size(), prompt_tokens.size());
-            while (lcp < lim && cached_tokens[lcp] == prompt_tokens[lcp]) ++lcp;
-            if (lcp == prompt_tokens.size() && lcp > 0) --lcp; // Ensure at least 1 token decoded for logits
-        }
-
+        // 3. Prefix KV reuse (text-only fast path; vision clears KV cleanly)
         llama_memory_t mem = llama_get_memory(ctx);
         size_t start_pos = 0;
-        if (lcp > 0) {
-            if (llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1)) {
+        if (!has_vision && !need_rebuild && !cached_tokens.empty()) {
+            size_t lcp = 0;
+            size_t lim = std::min(cached_tokens.size(), prompt_tokens.size());
+            while (lcp < lim && cached_tokens[lcp] == prompt_tokens[lcp]) ++lcp;
+            if (lcp == prompt_tokens.size() && lcp > 0) --lcp;
+            if (lcp > 0 && llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1)) {
                 start_pos = lcp;
                 cached_tokens.resize(lcp);
             } else {
                 llama_memory_clear(mem, false);
                 cached_tokens.clear();
-                start_pos = 0;
             }
         } else {
             llama_memory_clear(mem, false);
             cached_tokens.clear();
-            start_pos = 0;
         }
         res.prefix_reused = static_cast<int>(start_pos);
 
@@ -795,17 +905,39 @@ struct SteplessEngine {
             ~ThreadpoolGuard() { if (tp) ggml_threadpool_pause(tp); }
         } tp_guard(threadpool);
 
-        // 4. Prefill prompt
-        fprintf(stderr, "[steplessd] PREFILL start in=%u reused=%d ctx=%u gbnf_len=%zu\n",
-                n_in, res.prefix_reused, res.n_ctx, gbnf_grammar.size());
+        // 4. Prefill prompt (text or multimodal ViT + M-RoPE chunks)
+        fprintf(stderr, "[steplessd] PREFILL start in=%u imgs=%d reused=%d ctx=%u gbnf_len=%zu\n",
+                n_in, res.image_count, res.prefix_reused, res.n_ctx, gbnf_grammar.size());
         fflush(stderr);
         double t_pp0 = now_us();
-        if (!eval_tokens_locked(prompt_tokens, start_pos, true)) {
-            llama_memory_clear(mem, false);
-            cached_tokens.clear();
-            res.error = "prompt prefill failed";
-            busy.store(false);
-            return res;
+        llama_pos n_past = 0;
+        if (has_vision) {
+            int32_t erc = -1;
+            try {
+                erc = mtmd_helper_eval_chunks(mctx, ctx, chunks, 0, 0,
+                                              static_cast<int32_t>(llama_n_batch(ctx)),
+                                              true, &n_past);
+            } catch (const std::exception &e) {
+                fprintf(stderr, "[steplessd] mtmd_helper_eval_chunks threw: %s\n", e.what());
+                fflush(stderr);
+                erc = -1;
+            }
+            cleanup_vision();
+            if (erc != 0) {
+                llama_memory_clear(mem, false);
+                res.error = "multimodal prefill failed rc=" + std::to_string(erc);
+                busy.store(false);
+                return res;
+            }
+        } else {
+            if (!eval_tokens_locked(prompt_tokens, start_pos, true)) {
+                llama_memory_clear(mem, false);
+                cached_tokens.clear();
+                res.error = "prompt prefill failed";
+                busy.store(false);
+                return res;
+            }
+            n_past = static_cast<llama_pos>(prompt_tokens.size());
         }
         res.prompt_ms = (now_us() - t_pp0) / 1000.0;
         std::vector<llama_token> all_tokens = prompt_tokens;
@@ -895,9 +1027,9 @@ struct SteplessEngine {
             all_tokens.push_back(tok);
             ++n_gen;
 
-            // Check mid-generation expansion fuse (never silently truncate unlimited generation!)
+            // Check mid-generation expansion fuse (text-only; vision keeps fixed n_ctx)
             uint32_t live_ctx = cur_ctx.load();
-            if (all_tokens.size() + 16 >= live_ctx) {
+            if (!has_vision && all_tokens.size() + 16 >= live_ctx) {
                 if (live_ctx >= kMaxCtx) {
                     res.finish_reason = "length";
                     break;
@@ -913,7 +1045,6 @@ struct SteplessEngine {
                 res.resize_ms += exp_ms;
                 res.n_ctx = cur_ctx.load();
                 ++res.expansions_in_gen;
-                // Replay all tokens into expanded KV cache
                 if (!eval_tokens_locked(all_tokens, 0, true)) {
                     res.error = "replay after expansion failed";
                     if (grmr) llama_sampler_free(grmr);
@@ -921,13 +1052,18 @@ struct SteplessEngine {
                     busy.store(false);
                     return res;
                 }
+                n_past = static_cast<llama_pos>(all_tokens.size());
                 continue;
             }
+            if (has_vision && static_cast<uint32_t>(n_in + n_gen + 8) >= live_ctx) {
+                res.finish_reason = "length";
+                break;
+            }
 
-            // Normal single-token decode step
+            // Normal single-token decode step (uses exact M-RoPE n_past cursor!)
             llama_batch_ext_clear(batch);
             int32_t idx = llama_batch_ext_add_token(batch, 0, tok);
-            llama_pos pos = static_cast<llama_pos>(all_tokens.size() - 1);
+            llama_pos pos = n_past++;
             llama_batch_ext_set_pos(batch, idx, &pos);
             llama_batch_ext_set_output_logits(batch, idx, true);
             int32_t drc = -1;
@@ -953,7 +1089,8 @@ struct SteplessEngine {
         res.completion_tokens = n_gen;
         res.content = std::move(output);
         res.ok = true;
-        cached_tokens = std::move(all_tokens);
+        if (!has_vision) cached_tokens = std::move(all_tokens);
+        else cached_tokens.clear();
 
         fprintf(stderr, "[steplessd] DONE out=%d tg=%.1f t/s (%.1f ms)\n",
                 n_gen, res.predict_ms > 0.01 ? (n_gen * 1000.0 / res.predict_ms) : 0.0, res.predict_ms);
@@ -968,6 +1105,10 @@ struct SteplessEngine {
 
     ~SteplessEngine() {
         free_ctx_locked();
+        if (mctx) {
+            mtmd_free(mctx);
+            mctx = nullptr;
+        }
         if (threadpool) {
             ggml_threadpool_free(threadpool);
             threadpool = nullptr;
@@ -981,20 +1122,86 @@ struct SteplessEngine {
 };
 
 // ============================================================================
-// ChatML Prompt Formatter (Qwen3.5 + reasoning_budget=0 default)
+// ChatML Prompt Formatter (Qwen3.5 + Multimodal OpenAI content[] / images[])
 // ============================================================================
-std::string format_qwen35_chatml(const std::vector<JVal> &messages, bool enable_thinking) {
+std::string format_qwen35_chatml(const std::vector<JVal> &messages,
+                                 const JVal *top_images,
+                                 bool enable_thinking,
+                                 std::vector<ImageInput> &images_out) {
+    const std::string marker = mtmd_default_marker();
     std::string out;
     out.reserve(4096);
-    for (const auto &m : messages) {
+
+    int last_user_idx = -1;
+    for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
+        if (messages[i].get_str("role", "user") == "user") last_user_idx = i;
+    }
+
+    for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
+        const auto &m = messages[i];
         std::string role = m.get_str("role", "user");
-        std::string content = m.get_str("content", "");
-        out += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
+        std::string content_str;
+
+        if (i == last_user_idx && top_images && top_images->type == JVal::J_ARR) {
+            for (const auto &iv : top_images->arr) {
+                if (iv.type == JVal::J_STR && !iv.str.empty()) {
+                    ImageInput inp;
+                    if (iv.str.rfind("data:", 0) == 0) {
+                        size_t comma = iv.str.find(',');
+                        if (comma != std::string::npos) inp.bytes = base64_decode(iv.str.substr(comma + 1));
+                    } else {
+                        inp.path = iv.str;
+                    }
+                    images_out.push_back(std::move(inp));
+                    content_str += marker + "\n";
+                }
+            }
+        }
+
+        const JVal *cval = m.get("content");
+        if (cval && cval->type == JVal::J_STR) {
+            content_str += cval->str;
+        } else if (cval && cval->type == JVal::J_ARR) {
+            for (const auto &part : cval->arr) {
+                std::string ptype = part.get_str("type");
+                if (ptype == "text") {
+                    content_str += part.get_str("text");
+                } else if (ptype == "image_path") {
+                    std::string p = part.get_str("path");
+                    if (p.empty()) p = part.get_str("image_path");
+                    if (!p.empty()) {
+                        ImageInput inp;
+                        inp.path = p;
+                        images_out.push_back(std::move(inp));
+                        content_str += marker;
+                    }
+                } else if (ptype == "image_url") {
+                    std::string url;
+                    if (const JVal *iu = part.get("image_url")) {
+                        if (iu->type == JVal::J_STR) url = iu->str;
+                        else url = iu->get_str("url");
+                    }
+                    if (!url.empty()) {
+                        ImageInput inp;
+                        if (url.rfind("data:", 0) == 0) {
+                            size_t comma = url.find(',');
+                            if (comma != std::string::npos) inp.bytes = base64_decode(url.substr(comma + 1));
+                        } else if (url.rfind("file://", 0) == 0) {
+                            inp.path = url.substr(7);
+                        } else {
+                            inp.path = url;
+                        }
+                        images_out.push_back(std::move(inp));
+                        content_str += marker;
+                    }
+                }
+            }
+        }
+        out += "<|im_start|>" + role + "\n" + content_str + "<|im_end|>\n";
     }
     if (enable_thinking) {
         out += "<|im_start|>assistant\n";
     } else {
-        // Equivalent to --reasoning-budget 0 on Qwen3/3.5: closes empty think block immediately
         out += "<|im_start|>assistant\n<think>\n\n</think>\n";
     }
     return out;
@@ -1115,18 +1322,22 @@ void handle_client(int cfd, SteplessEngine &eng) {
     }
 
     if (method == "GET" && path == "/props") {
-        char out[1024];
+        char out[1280];
         uint32_t c = eng.cur_ctx.load();
         int64_t idle_s = (now_ms() - eng.last_activity_ms.load()) / 1000;
+        bool vis_avail = (!eng.mmproj_path.empty() && access(eng.mmproj_path.c_str(), R_OK) == 0);
         snprintf(out, sizeof(out),
                  "{\"default_generation_settings\":{\"n_ctx\":%u,\"max_ctx\":%u},"
                  "\"stepless\":{\"enabled\":true,\"device\":\"%s\",\"weights_loaded\":%s,"
+                 "\"vision_available\":%s,\"vision_loaded\":%s,\"image_max_tokens\":%d,"
                  "\"model_load_ms\":%.1f,\"cur_ctx\":%u,\"min_ctx\":%u,\"max_ctx\":%u,"
                  "\"step_tokens\":%u,\"kv_mb\":%.1f,\"rss_mb\":%.1f,"
                  "\"resizes\":%llu,\"last_resize_ms\":%.1f,\"requests\":%llu,"
                  "\"idle_releases\":%llu,\"idle_sec\":%lld,\"idle_release_sec\":%d}}",
                  c > 0 ? c : kMaxCtx, kMaxCtx,
                  eng.device_name.c_str(), eng.ready.load() ? "true" : "false",
+                 vis_avail ? "true" : "false", eng.vision_loaded.load() ? "true" : "false",
+                 eng.image_max_tokens,
                  eng.model_load_ms, c, kMinCtx, kMaxCtx, kStepTokens,
                  c * 32.0 / 1024.0, read_rss_mb(),
                  static_cast<unsigned long long>(eng.total_resizes.load()),
@@ -1177,8 +1388,9 @@ void handle_client(int cfd, SteplessEngine &eng) {
             }
         }
 
-        std::string prompt = format_qwen35_chatml(msgs->arr, enable_thinking);
-        InferResult r = eng.infer_chat(prompt, gbnf, temp, max_tokens, min_ctx_hint, structured);
+        std::vector<ImageInput> images;
+        std::string prompt = format_qwen35_chatml(msgs->arr, req.get("images"), enable_thinking, images);
+        InferResult r = eng.infer_chat(prompt, images, gbnf, temp, max_tokens, min_ctx_hint, structured);
         if (!r.ok) {
             std::string err = "{\"error\":" + json_escape(r.error) + "}";
             send_http_json(cfd, 500, "Internal Server Error", err);
@@ -1193,13 +1405,13 @@ void handle_client(int cfd, SteplessEngine &eng) {
         char meta[1024];
         snprintf(meta, sizeof(meta),
                  "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
-                 "\"timings\":{\"prompt_n\":%d,\"prompt_eval_n\":%d,\"prefix_reused\":%d,"
+                 "\"timings\":{\"prompt_n\":%d,\"prompt_eval_n\":%d,\"image_n\":%d,\"prefix_reused\":%d,"
                  "\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
                  "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
                  "\"resize_ms\":%.2f,\"n_ctx\":%u,\"kv_mb\":%.1f,\"rss_mb\":%.1f,"
                  "\"mid_gen_expansions\":%d}",
                  r.prompt_tokens, r.completion_tokens, r.prompt_tokens + r.completion_tokens,
-                 r.prompt_tokens, pp_eval_n, r.prefix_reused,
+                 r.prompt_tokens, pp_eval_n, r.image_count, r.prefix_reused,
                  r.prompt_ms, pp_tps,
                  r.completion_tokens, r.predict_ms, tg_tps,
                  r.resize_ms, r.n_ctx, r.n_ctx * 32.0 / 1024.0, read_rss_mb(),
@@ -1231,6 +1443,7 @@ int main(int argc, char **argv) {
 
     SteplessEngine eng;
     eng.model_path  = "/data/adb/cli_anything/npu/models/qwen35-4b.gguf";
+    eng.mmproj_path = "/data/adb/cli_anything/npu/models/mmproj-qwen35-4b-f16.gguf";
     eng.backend_dir = "/data/adb/cli_anything/npu/llama/lib";
     eng.device_name = "HTP0";
     std::string host = "127.0.0.1";
@@ -1240,6 +1453,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) eng.model_path = argv[++i];
+        else if (a == "--mmproj" && i + 1 < argc) eng.mmproj_path = argv[++i];
+        else if (a == "--image-max-tokens" && i + 1 < argc) eng.image_max_tokens = atoi(argv[++i]);
         else if (a == "--backend-dir" && i + 1 < argc) eng.backend_dir = argv[++i];
         else if ((a == "-dev" || a == "--device") && i + 1 < argc) eng.device_name = argv[++i];
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) eng.n_threads = atoi(argv[++i]);
