@@ -426,8 +426,13 @@ void handle_client(int client_fd) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+
+    bool foreground = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--fg") == 0) foreground = true;
+    }
 
     int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (srv < 0) return 1;
@@ -447,6 +452,14 @@ int main() {
     if (listen(srv, 16) != 0) {
         close(srv);
         return 1;
+    }
+
+    if (!foreground) {
+        // Detach cleanly from parent session & stdio so service.sh / action.sh / adb su return immediately
+        if (daemon(0, 0) != 0) {
+            close(srv);
+            return 1;
+        }
     }
 
     for (;;) {
