@@ -18,7 +18,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DIST = os.path.join(ROOT, "dist")
-VERSION = "v3.5.0"
+VERSION = "v3.5.1"
 MODID = "cli_anything_zygisk"
 IS_WIN = platform.system() == "Windows"
 

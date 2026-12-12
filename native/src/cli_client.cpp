@@ -110,14 +110,14 @@ int send_hub_json(const char *json, size_t len) {
 
 void usage() {
     fprintf(stderr,
-            "Android CLI-Anything Native On-Phone Client (v3.5.0)\n"
+            "Android CLI-Anything Native On-Phone Client (v3.5.1)\n"
             "Usage:\n"
             "  cli ping | fg | sockets | screen | wake | unlock <pin>\n"
             "  cli scope list | add <pkg> | remove <pkg>\n"
             "  cli launch <pkg_or_pkg/.Activity>\n"
             "  cli status [pkg] | back [pkg]\n"
             "  cli tree [pkg] [filter] | sem [pkg] [filter] | dump [filter]\n"
-            "  cli cap [out.bmp] [maxDim=960]\n"
+            "  cli cap [out.bmp] [maxDim=960] [--crop x1,y1,x2,y2] [--grid]\n"
             "  cli click <pkg> <text> | click-id <pkg> <id> | click-desc <pkg> <desc> | click-ref <pkg> <@vN/@sN>\n"
             "  cli utap <x> <y> [ms] | uswipe <x1> <y1> <x2> <y2> [ms] | uclick <pkg> <@vN|text>\n"
             "  cli sms [limit] | notify [limit] [filter] | clip [set <text>]\n"
@@ -190,8 +190,26 @@ int main(int argc, char **argv) {
         fputs("}\n", fp);
     } else if (strcmp(cmd, "cap") == 0) {
         fputs("{\"hub\":\"cap\"", fp);
-        if (argc >= 3) { fputs(",\"path\":", fp); append_escaped(fp, argv[2]); }
-        if (argc >= 4) fprintf(fp, ",\"maxDim\":%d", atoi(argv[3]));
+        bool got_path = false;
+        bool got_dim = false;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--grid") == 0) {
+                fputs(",\"grid\":true", fp);
+            } else if (strcmp(argv[i], "--crop") == 0 && i + 1 < argc) {
+                fputs(",\"crop\":", fp);
+                append_escaped(fp, argv[++i]);
+            } else if (strncmp(argv[i], "--crop=", 7) == 0) {
+                fputs(",\"crop\":", fp);
+                append_escaped(fp, argv[i] + 7);
+            } else if (!got_path) {
+                fputs(",\"path\":", fp);
+                append_escaped(fp, argv[i]);
+                got_path = true;
+            } else if (!got_dim) {
+                fprintf(fp, ",\"maxDim\":%d", atoi(argv[i]));
+                got_dim = true;
+            }
+        }
         fputs("}\n", fp);
     } else if (strcmp(cmd, "sms") == 0) {
         fputs("{\"hub\":\"sms\"", fp);

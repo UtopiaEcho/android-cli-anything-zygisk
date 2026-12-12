@@ -1,4 +1,4 @@
-# Android CLI-Anything (Zygisk Edition · v3.5.0)
+# Android CLI-Anything (Zygisk Edition · v3.5.1)
 
 **Zero-Xposed, zero-MCP, zero-APK, self-unmapping (`dlclose`) L3 Zygisk module + On-Device Native `cli` & Auto-Thaw Hub (`/dev/uinput` Hardware Touch · Fast RAW Cap · Chrome CDP · SMS/Notify/Clip · Cold UI Fallback) + Optional Stepless Dynamic KV & Offline Multimodal Vision Hexagon NPU Agent.**
 
@@ -6,7 +6,7 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
 
 ---
 
-## Architecture Highlights (v3.5.0)
+## Architecture Highlights (v3.5.1)
 
 1. **Zero Xposed / Zero ART Hook / Zero Module APK / Instant Self-`dlclose`**:
    - Native `zygisk/arm64-v8a.so` (11.5 KB) & `zygisk/armeabi-v7a.so` (8.9 KB) — zero `libc++_shared.so`, 16 KB aligned.
@@ -17,7 +17,7 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
    - **Single-Call Multi-Step `batch` & `wait-node`**: execute `launch` → `wait-node` → `click` → `type` → `tree` pipelines directly inside the phone via `bin/cli` (11 KB) with zero PC Python and zero `adb forward`!
    - **Zero-Boundary Complementary Channels (v3.4.0 – v3.5.0, all native inside `cli_anythingd`, ~65 KB, zero `libc++_shared`)**:
      - **Linux `/dev/uinput` Hardware Virtual Touchscreen (`utap` / `uswipe` / `uclick`)**: registers a real `INPUT_PROP_DIRECT` multi-touch device (`cli-anything-touch`, `MotionEvent.flags == 0`) with cubic-Bezier ease-in-out human swipe curves and `1 ms` Zygisk-bounds → hardware-finger `uclick` combo.
-     - **Ultra-Fast RAW Screen Capture (`cap`)**: reads uncompressed `screencap` RGBA directly in C++ memory, downsamples to target `maxDim` (e.g. `480` / `720` / `960`), and writes a standard 24-bit bottom-up BMP (`~170–250 ms` warm, zero PNG/H.264 overhead) ready for `libmtmd.so` or local CV.
+     - **Ultra-Fast RAW Screen Capture + 1:1 Native Crop & Ruler Grid (`cap`)**: reads uncompressed `screencap` RGBA directly in C++ memory (`~200 ms`, zero PNG/H.264 overhead), supports **`--crop x1,y1,x2,y2`** (1:1 native pixel zoom for Coarse-to-Fine `< 5 px` VLM precision) and **`--grid`** (embedded 5×7 bitmap font 0–1000 coordinate ruler overlay, zero external libs).
      - **Native Chrome / Edge / Brave CDP Bridge (`cdp`)**: zero-dependency RFC 6455 WebSocket client over `@chrome_devtools_remote` abstract sockets (`cdp sockets | list | dom | eval | nav`).
      - **Non-UI System Shortcuts (`sms` / `notify` / `clip`)**: `< 50 ms` SMS + automatic 4–8 digit OTP extraction, structured notification dump, and Android 8–17 UTF-8 clipboard read/write.
      - **System Layer & Zero-Install Cold Fallback (`screen` / `wake` / `unlock` / `dump`)**: screen/lockstate check, Bezier PIN unlock, and zero-injection `uiautomator` XML parser (`@u1..@uN` with `cx/cy`) for unscoped or non-restartable apps.
@@ -28,7 +28,7 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
    - **Live Introspection**: `status`, `prefs`, `reflect` (`activity` / `app` / `@vN` / class name), `activity`, `back`.
 4. **Optional On-Device Stepless Dynamic KV & Offline Multimodal Vision NPU Agent (`bin/npu_steplessd` + `bin/mobile-agent`)**:
    - **Zero-Reload Stepless FP16 KV Cache (`2K .. 128K`, `512`-token / `16 MB` steps)**: keeps `Qwen3.5-4B` weights permanently hot on Qualcomm Hexagon HTP NPU (`HTP0`, `no_host=true`) while dynamically resizing lossless FP16 KV cache in CPU RAM (`offload_kqv=false`) in **`59 ms – 1.5 s`** — zero model reload!
-   - **Offline Multimodal Vision (`libmtmd.so` + `mmproj-qwen35-4b-f16.gguf`)**: lazy-loads the FP16 ViT projector in **`~0.63 s`** strictly on 6-core CPU (`use_gpu=false`, zero Hexagon 4 GB IOVA conflict, `0 MB` overhead if text-only), accepts top-level `images[]` or OpenAI `messages[].content[]` (`image_path` / `image_url`), tracks M-RoPE `n_past`, and combines seamlessly with strict GBNF JSON Schema (`5.8 s` ViT+prefill at `480px`, `10.5 t/s` decode on HTP0).
+   - **Offline Multimodal Vision (`libmtmd.so` + `mmproj-qwen35-4b-f16.gguf` + Optional `Vulkan0` GPU)**: lazy-loads the FP16 ViT projector in **`~0.53 s`** on optional Adreno **`Vulkan0`** GPU (`libggml-vulkan.so` dynamic plugin, `~8.4 s` ViT encode) or 6-core CPU fallback (`~10.9 s`) — zero Hexagon 4 GB IOVA conflict, `0 MB` overhead if text-only. Combined with **`cli cap --crop --grid`** Coarse-to-Fine zoom, achieves **`< 5 px`** target accuracy in `~24 s` total on-device.
    - **3-Layer Exact Sizing**: real-time `< 0.5 ms` `llama_tokenize()` / `mtmd_helper_get_n_tokens()` count + hysteresis hold/shrink window + automatic 60s idle release back to **`0 MB`** KV (and `59 ms` instant wake-up), plus mid-generation auto-expansion fuse for unlimited output.
    - **248K-Vocab Rejection-Sampling GBNF**: `0.01 ms/token` strict JSON Schema grammar enforcement + persistent idle-paused `ggml_threadpool` (0.0% idle CPU).
 
@@ -56,7 +56,7 @@ python scripts/build.py
 
 ### 2. Flash & Activate
 
-Flash `dist/cli_anything_zygisk-v3.5.0.zip` in SukiSU / KernelSU / Magisk / APatch Manager and reboot once. After first reboot, editing `scope.txt` or hot-pushing `engine.dex` needs **zero phone reboots**.
+Flash `dist/cli_anything_zygisk-v3.5.1.zip` in SukiSU / KernelSU / Magisk / APatch Manager and reboot once. After first reboot, editing `scope.txt` or hot-pushing `engine.dex` needs **zero phone reboots**.
 
 ### 3. Control Directly On-Device (No PC Python / No MCP Required!)
 
@@ -90,7 +90,8 @@ adb shell 'su -c "cli uclick com.android.settings 蓝牙"'        # Zygisk 1ms b
 adb shell 'su -c "cli cdp list"'                               # Native Chrome/Edge/Brave CDP tabs
 adb shell 'su -c "cli cdp eval \"document.title\""'            # Execute JS over @chrome_devtools_remote
 adb shell 'su -c "cli cdp dom"'                                # Extract interactive DOM nodes & coords
-adb shell 'su -c "cli cap /data/local/tmp/cap.bmp 720"'        # Fast RAW -> 24-bit BMP capture (for VLM/CV)
+adb shell 'su -c "cli cap /data/local/tmp/cap.bmp 720 --grid"' # Fast RAW -> BMP + 0..1000 coordinate ruler
+adb shell 'su -c "cli cap /data/local/tmp/z.bmp --crop 0,940,480,1300 --grid"' # 1:1 native optical zoom + ruler
 
 # On-device offline Hexagon NPU Mobile-Agent & Multimodal Vision
 # (models at /data/adb/cli_anything/npu/models/{qwen35-4b.gguf, mmproj-qwen35-4b-f16.gguf})

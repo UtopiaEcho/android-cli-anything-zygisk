@@ -17,7 +17,7 @@ namespace {
 
 constexpr const char *kHubSocketName = "cli_anything_hub";
 constexpr const char *kScopePath = "/data/adb/cli_anything/scope.txt";
-constexpr const char *kVersion = "3.5.0";
+constexpr const char *kVersion = "3.5.1";
 constexpr size_t kMaxReqBytes = 256 * 1024;
 constexpr size_t kMaxRespBytes = 2 * 1024 * 1024;
 

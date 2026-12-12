@@ -1386,18 +1386,130 @@ static void handle_hub_cdp(const char *req, StrBuf *out) {
 }
 
 // ============================================================================
-// #3: Ultra-Fast RAW Screen Capture -> Downsampled 24-bit BMP (~60-85 ms)
+// #3: Ultra-Fast RAW Screen Capture -> Downsampled / 1:1 Cropped 24-bit BMP
+// Optional --crop x1,y1,x2,y2 (1:1 native optical zoom) + --grid (0..1000 ruler)
 // Zero PNG/H.264 compression overhead; directly readable by libmtmd/stb_image.
 // ============================================================================
+static inline void bmp_blend_px(uint8_t *buf, uint32_t dw, uint32_t dh, uint32_t stride,
+                                int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t alpha) {
+    if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= dw || static_cast<uint32_t>(y) >= dh) return;
+    uint8_t *p = buf + static_cast<size_t>(dh - 1u - static_cast<uint32_t>(y)) * stride + static_cast<size_t>(x) * 3u;
+    uint32_t a = alpha;
+    uint32_t inv = 255u - a;
+    p[0] = static_cast<uint8_t>((p[0] * inv + b * a) / 255u);
+    p[1] = static_cast<uint8_t>((p[1] * inv + g * a) / 255u);
+    p[2] = static_cast<uint8_t>((p[2] * inv + r * a) / 255u);
+}
+
+static void bmp_draw_digit_5x7(uint8_t *buf, uint32_t dw, uint32_t dh, uint32_t stride,
+                               int x0, int y0, int digit, int scale,
+                               uint8_t r, uint8_t g, uint8_t b) {
+    static const uint8_t kFont[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, // 0
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, // 2
+        {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, // 3
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, // 4
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, // 5
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, // 6
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, // 7
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, // 8
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, // 9
+    };
+    if (digit < 0 || digit > 9) return;
+    for (int row = 0; row < 7; ++row) {
+        uint8_t bits = kFont[digit][row];
+        for (int col = 0; col < 5; ++col) {
+            if (bits & (1u << (4 - col))) {
+                for (int sy = 0; sy < scale; ++sy) {
+                    for (int sx = 0; sx < scale; ++sx) {
+                        bmp_blend_px(buf, dw, dh, stride, x0 + col * scale + sx, y0 + row * scale + sy, r, g, b, 255);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void bmp_draw_label_num(uint8_t *buf, uint32_t dw, uint32_t dh, uint32_t stride,
+                               int x0, int y0, int val, int scale,
+                               uint8_t r, uint8_t g, uint8_t b) {
+    char s[12];
+    int len = snprintf(s, sizeof(s), "%d", val);
+    if (len <= 0) return;
+    int pad = scale + 1;
+    int tw = len * 6 * scale - scale;
+    int th = 7 * scale;
+    int bx0 = x0 - pad, by0 = y0 - pad;
+    int bx1 = x0 + tw + pad, by1 = y0 + th + pad;
+    for (int y = by0; y <= by1; ++y) {
+        for (int x = bx0; x <= bx1; ++x) {
+            bmp_blend_px(buf, dw, dh, stride, x, y, 0, 0, 0, 190);
+        }
+    }
+    for (int i = 0; i < len; ++i) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            bmp_draw_digit_5x7(buf, dw, dh, stride, x0 + i * 6 * scale, y0, s[i] - '0', scale, r, g, b);
+        }
+    }
+}
+
+static void bmp_draw_coord_grid(uint8_t *buf, uint32_t dw, uint32_t dh, uint32_t stride) {
+    int scale = (dw >= 500 || dh >= 900) ? 2 : 1;
+    // Draw horizontal lines (Y = 100..900) & right-edge labels (avoids covering left-aligned text)
+    for (int v = 100; v <= 900; v += 100) {
+        int y = static_cast<int>((static_cast<uint64_t>(v) * dh) / 1000u);
+        bool major = (v % 200 == 0);
+        for (uint32_t x = 0; x < dw; ++x) {
+            if (!major && ((x / 3u) & 1u)) continue; // dashed minor line
+            bmp_blend_px(buf, dw, dh, stride, static_cast<int>(x), y,
+                         major ? 0 : 255, major ? 255 : 220, major ? 255 : 0, major ? 120 : 75);
+        }
+        int lbl_w = 3 * 6 * scale + 2 * (scale + 1);
+        int lx = static_cast<int>(dw) - lbl_w - 2;
+        int ly = y - (7 * scale) / 2;
+        if (ly < 2) ly = 2;
+        if (ly + 7 * scale + 2 >= static_cast<int>(dh)) ly = static_cast<int>(dh) - 7 * scale - 3;
+        bmp_draw_label_num(buf, dw, dh, stride, lx, ly, v, scale,
+                           major ? 0 : 255, major ? 255 : 230, major ? 255 : 40);
+    }
+    // Draw vertical lines (X = 100..900) & top-edge labels at 200/400/600/800
+    for (int v = 100; v <= 900; v += 100) {
+        int x = static_cast<int>((static_cast<uint64_t>(v) * dw) / 1000u);
+        bool major = (v % 200 == 0);
+        for (uint32_t y = 0; y < dh; ++y) {
+            if (!major && ((y / 3u) & 1u)) continue;
+            bmp_blend_px(buf, dw, dh, stride, x, static_cast<int>(y),
+                         major ? 0 : 255, major ? 255 : 220, major ? 255 : 0, major ? 120 : 75);
+        }
+        if (major) {
+            int tw = 3 * 6 * scale - scale;
+            int lx = x - tw / 2;
+            if (lx < 3) lx = 3;
+            if (lx + tw + 3 >= static_cast<int>(dw)) lx = static_cast<int>(dw) - tw - 4;
+            bmp_draw_label_num(buf, dw, dh, stride, lx, 4, v, scale, 0, 255, 255);
+        }
+    }
+}
+
 static void handle_hub_cap(const char *req, StrBuf *out) {
     char out_path[256]{};
     if (!json_get_string(req, "path", out_path, sizeof(out_path))) {
         snprintf(out_path, sizeof(out_path), "/data/local/tmp/cli_cap.bmp");
     }
-    int max_dim = 960; // default max long-edge px (fast for VLM & CV while keeping text sharp)
-    json_get_int(req, "maxDim", &max_dim);
-    if (max_dim < 160) max_dim = 160;
-    if (max_dim > 3200) max_dim = 3200;
+    int max_dim = 0;
+    bool has_max_dim = json_get_int(req, "maxDim", &max_dim);
+    bool draw_grid = json_get_bool(req, "grid", false);
+
+    // Optional crop: "x1,y1,x2,y2"
+    char crop_str[96]{};
+    bool has_crop = false;
+    int cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+    if (json_get_string(req, "crop", crop_str, sizeof(crop_str)) && crop_str[0]) {
+        if (sscanf(crop_str, "%d,%d,%d,%d", &cx1, &cy1, &cx2, &cy2) == 4) {
+            has_crop = true;
+        }
+    }
 
     struct timeval t0 {}, t1 {};
     gettimeofday(&t0, nullptr);
@@ -1446,11 +1558,35 @@ static void handle_hub_cap(const char *req, StrBuf *out) {
     }
     const uint8_t *rgba = (got >= pixel_bytes + 4) ? (raw_buf + 4) : raw_buf;
 
-    uint32_t long_edge = (w > h) ? w : h;
-    uint32_t dw = w, dh = h;
+    // Resolve source ROI (full screen or clamped 1:1 native crop)
+    uint32_t rx0 = 0, ry0 = 0, rw = w, rh = h;
+    if (has_crop) {
+        if (cx1 < 0) cx1 = 0;
+        if (cy1 < 0) cy1 = 0;
+        if (cx2 > static_cast<int>(w)) cx2 = static_cast<int>(w);
+        if (cy2 > static_cast<int>(h)) cy2 = static_cast<int>(h);
+        if (cx2 - cx1 >= 16 && cy2 - cy1 >= 16) {
+            rx0 = static_cast<uint32_t>(cx1);
+            ry0 = static_cast<uint32_t>(cy1);
+            rw  = static_cast<uint32_t>(cx2 - cx1);
+            rh  = static_cast<uint32_t>(cy2 - cy1);
+        } else {
+            has_crop = false;
+        }
+    }
+
+    // When --crop is set without explicit maxDim, preserve 1:1 native resolution!
+    if (!has_max_dim) {
+        max_dim = has_crop ? static_cast<int>((rw > rh) ? rw : rh) : 960;
+    }
+    if (max_dim < 160) max_dim = 160;
+    if (max_dim > 3200) max_dim = 3200;
+
+    uint32_t long_edge = (rw > rh) ? rw : rh;
+    uint32_t dw = rw, dh = rh;
     if (long_edge > static_cast<uint32_t>(max_dim)) {
-        dw = (w * static_cast<uint32_t>(max_dim)) / long_edge;
-        dh = (h * static_cast<uint32_t>(max_dim)) / long_edge;
+        dw = (rw * static_cast<uint32_t>(max_dim)) / long_edge;
+        dh = (rh * static_cast<uint32_t>(max_dim)) / long_edge;
         if (dw < 16) dw = 16;
         if (dh < 16) dh = 16;
     }
@@ -1485,11 +1621,11 @@ static void handle_hub_cap(const char *req, StrBuf *out) {
     memset(out_pixels, 0, img_size);
 
     for (uint32_t y = 0; y < dh; ++y) {
-        uint32_t sy = (y * h) / dh;
+        uint32_t sy = ry0 + (y * rh) / dh;
         const uint8_t *src_row = rgba + static_cast<size_t>(sy) * w * 4u;
         uint8_t *dst_row = out_pixels + static_cast<size_t>(dh - 1u - y) * row_stride;
         for (uint32_t x = 0; x < dw; ++x) {
-            uint32_t sx = (x * w) / dw;
+            uint32_t sx = rx0 + (x * rw) / dw;
             const uint8_t *px = src_row + sx * 4u;
             // BMP stores BGR
             dst_row[x * 3 + 0] = px[2];
@@ -1498,6 +1634,10 @@ static void handle_hub_cap(const char *req, StrBuf *out) {
         }
     }
     free(raw_buf);
+
+    if (draw_grid) {
+        bmp_draw_coord_grid(out_pixels, dw, dh, row_stride);
+    }
 
     int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (ofd < 0) {
@@ -1517,12 +1657,13 @@ static void handle_hub_cap(const char *req, StrBuf *out) {
     long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_usec - t0.tv_usec) / 1000L;
 
     char resp[512];
-    snprintf(resp, sizeof(resp),
-             "{\"ok\":true,\"_hub\":true,\"path\":");
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"_hub\":true,\"path\":");
     out->append_str(resp);
     append_json_escaped_cstr(out, out_path);
     snprintf(resp, sizeof(resp),
-             ",\"srcWidth\":%u,\"srcHeight\":%u,\"width\":%u,\"height\":%u,\"format\":%u,\"bytes\":%u,\"capMs\":%ld}",
-             w, h, dw, dh, fmt, file_size, elapsed_ms);
+             ",\"srcWidth\":%u,\"srcHeight\":%u,\"crop\":[%u,%u,%u,%u],\"width\":%u,\"height\":%u,"
+             "\"grid\":%s,\"format\":%u,\"bytes\":%u,\"capMs\":%ld}",
+             w, h, rx0, ry0, rx0 + rw, ry0 + rh, dw, dh,
+             draw_grid ? "true" : "false", fmt, file_size, elapsed_ms);
     out->append_str(resp);
 }
