@@ -103,6 +103,10 @@ adb shell 'su -c "mobile-agent stop"'
 
 PC Python client (`cli/phone.py`) is also included for optional desktop workflows.
 
+### 4. Ready-to-Use AI Agent Skill
+
+A universal, self-contained Agent Skill manual covering all `cli` commands, `cli batch` pipelines, `--crop --grid` visual grounding, and optional on-device `mobile-agent` delegation is included at [`skills/android-cli-anything/SKILL.md`](skills/android-cli-anything/SKILL.md).
+
 ---
 
 ## Bootloop Recovery
