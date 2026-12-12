@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .scope_tmp
 .DS_Store
+*.gguf
+*.tar.gz
+third_party/

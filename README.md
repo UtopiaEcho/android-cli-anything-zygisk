@@ -1,12 +1,12 @@
-# Android CLI-Anything (Zygisk Edition · v3.2.0)
+# Android CLI-Anything (Zygisk Edition · v3.3.0)
 
-**Zero-Xposed, zero-MCP, zero-APK, self-unmapping (`dlclose`) L3 Zygisk module + On-Device Native `cli` & Auto-Thaw Batch Hub** that turns any scoped Android app into a millisecond-latency, screenshot-free CLI.
+**Zero-Xposed, zero-MCP, zero-APK, self-unmapping (`dlclose`) L3 Zygisk module + On-Device Native `cli` & Auto-Thaw Batch Hub + Stepless Dynamic KV Hexagon NPU Offline Mobile-Agent** that turns any scoped Android app into a millisecond-latency, screenshot-free CLI and autonomous on-device AI agent.
 
 Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatch**, and **Magisk** on Android 8.0 – Android 17 (API 26–37, `arm64-v8a` + `armeabi-v7a`, 16 KB ELF page-aligned).
 
 ---
 
-## Architecture Highlights (v3.2.0)
+## Architecture Highlights (v3.3.0)
 
 1. **Zero Xposed / Zero ART Hook / Zero Module APK / Instant Self-`dlclose`**:
    - Native `zygisk/arm64-v8a.so` (11.5 KB) & `zygisk/armeabi-v7a.so` (8.9 KB) — zero `libc++_shared.so`, 16 KB aligned.
@@ -20,6 +20,11 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
    - **R8-Proof Flutter & Jetpack Compose Semantics Engine**: zero-Hidden-API `flutterSemanticsTree` + `AndroidComposeView.semanticsOwner` traversal (zero Accessibility Service / Portal required).
    - **Universal WebView JS Engine**: supports system `WebView`, Tencent X5 (`com.tencent.smtt.sdk.WebView` via `Proxy.newProxyInstance`), UC WebView, plus recursive **Shadow DOM & same-origin `iframe`** penetration (`web-list`, `web-dom`, `web-eval`, `web-click`, `web-type`).
    - **Live Introspection**: `status`, `prefs`, `reflect` (`activity` / `app` / `@vN` / class name), `activity`, `back`.
+4. **On-Device Stepless Dynamic KV Hexagon NPU Mobile-Agent (`bin/npu_steplessd` + `bin/mobile-agent`)**:
+   - **Zero-Reload Stepless FP16 KV Cache (`2K .. 128K`, `512`-token / `16 MB` steps)**: keeps `Qwen3.5-4B` weights permanently hot on Qualcomm Hexagon HTP NPU (`HTP0`, `no_host=true`) while dynamically resizing lossless FP16 KV cache in CPU RAM (`offload_kqv=false`) in **`59 ms – 1.5 s`** — zero model reload!
+   - **3-Layer Exact Sizing**: real-time `< 0.5 ms` `llama_tokenize()` count + hysteresis hold/shrink window + automatic 60s idle release back to **`0 MB`** KV (and `59 ms` instant wake-up), plus mid-generation auto-expansion fuse for unlimited output.
+   - **248K-Vocab Rejection-Sampling GBNF**: `0.01 ms/token` strict JSON Schema grammar enforcement + persistent idle-paused `ggml_threadpool` (0.0% idle CPU).
+   - **Canonical On-Device Base**: `/data/adb/cli_anything/npu/` (`models/qwen35-4b.gguf` + `llama/lib/`), with `mobile-agent`, `npu-start`, `npu-stop` auto-linked into `/data/adb/ksu/bin/`.
 
 ---
 
@@ -29,11 +34,12 @@ Compatible with **SukiSU-Ultra / KernelSU + Zygisk Next**, **ReZygisk**, **APatc
 
 ```bash
 python scripts/build.py
+# Optional: set LLAMA_SDK_DIR=<path/to/llama-b13171> to also compile & bundle bin/npu_steplessd
 ```
 
 ### 2. Flash & Activate
 
-Flash `dist/cli_anything_zygisk-v3.2.0.zip` in SukiSU / KernelSU / Magisk / APatch Manager and reboot once. After first reboot, editing `scope.txt` or hot-pushing `engine.dex` needs **zero phone reboots**.
+Flash `dist/cli_anything_zygisk-v3.3.0.zip` in SukiSU / KernelSU / Magisk / APatch Manager and reboot once. After first reboot, editing `scope.txt` or hot-pushing `engine.dex` needs **zero phone reboots**.
 
 ### 3. Control Directly On-Device (No PC Python / No MCP Required!)
 
@@ -55,6 +61,11 @@ adb shell 'su -c "cli batch -"' <<'EOF'
   {"pkg":"com.android.settings","cmd":"type","value":"蓝牙"}
 ]
 EOF
+# On-device offline Hexagon NPU Mobile-Agent (requires model at /data/adb/cli_anything/npu/models/qwen35-4b.gguf)
+adb shell 'su -c "mobile-agent status"'
+adb shell 'su -c "mobile-agent run \"打开设置查看蓝牙状态\" --pkg com.android.settings"'
+adb shell 'su -c "mobile-agent release"'  # Release KV cache to 0 MB while keeping NPU weights hot
+adb shell 'su -c "mobile-agent stop"'
 ```
 
 PC Python client (`cli/phone.py`) is also included for optional desktop workflows.

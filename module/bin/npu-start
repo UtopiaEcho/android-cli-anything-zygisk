@@ -1,0 +1,55 @@
+#!/system/bin/sh
+# Zero-Reload Stepless Dynamic FP16 KV-Cache Hexagon NPU Daemon launcher
+# Canonical runtime base: /data/adb/cli_anything/npu/
+MODDIR="/data/adb/modules/cli_anything_zygisk"
+NPU_DIR="/data/adb/cli_anything/npu"
+LLAMA_DIR="$NPU_DIR/llama"
+MODEL="${NPU_MODEL:-$NPU_DIR/models/qwen35-4b.gguf}"
+BIN="$MODDIR/bin/npu_steplessd"
+LOG="$NPU_DIR/server.log"
+PIDF="$NPU_DIR/server.pid"
+
+INIT_CTX="${1:-2048}"
+case "$INIT_CTX" in ''|*[!0-9]*) INIT_CTX=2048 ;; esac
+[ "$INIT_CTX" -lt 2048 ] && INIT_CTX=2048
+[ "$INIT_CTX" -gt 131072 ] && INIT_CTX=131072
+
+IDLE_SEC="${2:-60}"
+mkdir -p "$NPU_DIR/models"
+
+if [ -f "$PIDF" ] && kill -0 "$(head -n 1 "$PIDF" 2>/dev/null)" 2>/dev/null; then
+  if grep -q "npu_steplessd" "/proc/$(head -n 1 "$PIDF" 2>/dev/null)/cmdline" 2>/dev/null; then
+    echo "already running stepless pid=$(head -n 1 "$PIDF")"
+    exit 0
+  fi
+fi
+
+"$MODDIR/bin/npu-stop" >/dev/null 2>&1
+
+if [ ! -x "$BIN" ]; then
+  echo "ERROR: missing $BIN (build with LLAMA_SDK_DIR or install full module package)" >&2
+  exit 1
+fi
+if [ ! -f "$MODEL" ]; then
+  echo "ERROR: missing model $MODEL" >&2
+  exit 1
+fi
+if [ ! -d "$LLAMA_DIR/lib" ]; then
+  echo "ERROR: missing llama Hexagon runtime libs at $LLAMA_DIR/lib" >&2
+  exit 1
+fi
+
+export LD_LIBRARY_PATH="$LLAMA_DIR/lib:/vendor/lib64:/system/lib64"
+export ADSP_LIBRARY_PATH="$LLAMA_DIR/lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp"
+(
+  exec </dev/null >"$LOG" 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+  setsid "$BIN" \
+    -m "$MODEL" \
+    --backend-dir "$LLAMA_DIR/lib" \
+    -dev HTP0 -ngl 99 -t 6 \
+    --init-ctx "$INIT_CTX" \
+    --idle-sec "$IDLE_SEC" \
+    --host 127.0.0.1 --port 8080 &
+  echo $! > "$PIDF"
+)
+echo "started stepless pid=$(head -n 1 "$PIDF") model=$MODEL init_ctx=$INIT_CTX idle_sec=$IDLE_SEC"

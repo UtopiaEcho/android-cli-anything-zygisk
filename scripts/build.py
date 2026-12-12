@@ -18,7 +18,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DIST = os.path.join(ROOT, "dist")
-VERSION = "v3.2.0"
+VERSION = "v3.3.0"
 MODID = "cli_anything_zygisk"
 IS_WIN = platform.system() == "Windows"
 
@@ -220,6 +220,84 @@ def build_pie_bin(ndk_bin, src_rel, bin_name):
     return out_bin
 
 
+def find_llama_sdk():
+    cands = []
+    env_sdk = os.environ.get("LLAMA_SDK_DIR")
+    if env_sdk:
+        cands.append(env_sdk)
+    cands.extend([
+        os.path.join(ROOT, "third_party", "llama-sdk"),
+        r"F:\llm_models\llama-b13171-sdk\llama-b13171",
+    ])
+    for c in cands:
+        if c and os.path.isfile(os.path.join(c, "include", "llama.h")) and os.path.isfile(os.path.join(c, "lib", "libllama.so")):
+            return c
+    return None
+
+
+def build_mobile_agent(ndk_bin):
+    cxx = os.path.join(ndk_bin, "aarch64-linux-android28-clang++" + (".cmd" if IS_WIN else ""))
+    strip_tool = os.path.join(ndk_bin, "llvm-strip.exe" if IS_WIN else "llvm-strip")
+    readelf_tool = os.path.join(ndk_bin, "llvm-readelf.exe" if IS_WIN else "llvm-readelf")
+
+    out_dir = os.path.join(BUILD, "bin")
+    os.makedirs(out_dir, exist_ok=True)
+    out_bin = os.path.join(out_dir, "mobile-agent")
+
+    cmd = [
+        cxx, "-O2", "-std=c++17", "-Wall",
+        os.path.join(ROOT, "native", "src", "mobile_agent.cpp"),
+        "-static-libstdc++",
+        "-Wl,-z,max-page-size=16384",
+        "-o", out_bin,
+    ]
+    if IS_WIN:
+        cmd = ["cmd", "/c"] + cmd
+    run(cmd)
+    if os.path.isfile(strip_tool):
+        run([strip_tool, "--strip-all", out_bin])
+    verify_elf(readelf_tool, out_bin)
+    dist_bin = os.path.join(DIST, "mobile-agent")
+    shutil.copy2(out_bin, dist_bin)
+    print(f"[OK] Built mobile-agent: {os.path.getsize(out_bin):,} bytes (PIE, zero libc++_shared)", flush=True)
+    return out_bin
+
+
+def build_npu_steplessd(ndk_bin, llama_sdk):
+    if not llama_sdk:
+        print("[SKIP] LLAMA_SDK_DIR not found; skipping npu_steplessd (set LLAMA_SDK_DIR to bundle Hexagon NPU daemon)", flush=True)
+        return None
+    cxx = os.path.join(ndk_bin, "aarch64-linux-android31-clang++" + (".cmd" if IS_WIN else ""))
+    strip_tool = os.path.join(ndk_bin, "llvm-strip.exe" if IS_WIN else "llvm-strip")
+    readelf_tool = os.path.join(ndk_bin, "llvm-readelf.exe" if IS_WIN else "llvm-readelf")
+
+    out_dir = os.path.join(BUILD, "bin")
+    os.makedirs(out_dir, exist_ok=True)
+    out_bin = os.path.join(out_dir, "npu_steplessd")
+
+    cmd = [
+        cxx, "-O2", "-std=c++17", "-Wall", "-Wextra",
+        "-I", os.path.join(llama_sdk, "include"),
+        os.path.join(ROOT, "native", "src", "npu_steplessd.cpp"),
+        "-L", os.path.join(llama_sdk, "lib"),
+        "-lllama", "-lggml", "-lggml-base", "-lggml-cpu",
+        "-static-libstdc++", "-pthread",
+        "-Wl,-z,max-page-size=16384",
+        "-Wl,-rpath,/data/adb/cli_anything/npu/llama/lib",
+        "-o", out_bin,
+    ]
+    if IS_WIN:
+        cmd = ["cmd", "/c"] + cmd
+    run(cmd)
+    if os.path.isfile(strip_tool):
+        run([strip_tool, "--strip-all", out_bin])
+    verify_elf(readelf_tool, out_bin)
+    dist_bin = os.path.join(DIST, "npu_steplessd")
+    shutil.copy2(out_bin, dist_bin)
+    print(f"[OK] Built npu_steplessd: {os.path.getsize(out_bin):,} bytes (Hexagon NPU stepless KV daemon)", flush=True)
+    return out_bin
+
+
 def zip_add_file(zf, src_path, arcname, mode=0o644, force_lf=False):
     with open(src_path, "rb") as f:
         data = f.read()
@@ -232,7 +310,7 @@ def zip_add_file(zf, src_path, arcname, mode=0o644, force_lf=False):
     zf.writestr(zi, data)
 
 
-def package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path):
+def package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path, agent_path, npu_path=None):
     mod_root = os.path.join(ROOT, "module")
     out_zip = os.path.join(DIST, f"{MODID}-{VERSION}.zip")
     text_lf_files = {
@@ -241,6 +319,8 @@ def package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path):
         "service.sh",
         "action.sh",
         "uninstall.sh",
+        "bin/npu-start",
+        "bin/npu-stop",
         "META-INF/com/google/android/update-binary",
         "META-INF/com/google/android/updater-script",
     }
@@ -248,6 +328,8 @@ def package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path):
         "service.sh",
         "action.sh",
         "uninstall.sh",
+        "bin/npu-start",
+        "bin/npu-stop",
         "META-INF/com/google/android/update-binary",
     }
 
@@ -262,6 +344,9 @@ def package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path):
         zip_add_file(zf, so32_path, "zygisk/armeabi-v7a.so", mode=0o755, force_lf=False)
         zip_add_file(zf, daemon_path, "bin/cli_anythingd", mode=0o755, force_lf=False)
         zip_add_file(zf, cli_path, "bin/cli", mode=0o755, force_lf=False)
+        zip_add_file(zf, agent_path, "bin/mobile-agent", mode=0o755, force_lf=False)
+        if npu_path and os.path.isfile(npu_path):
+            zip_add_file(zf, npu_path, "bin/npu_steplessd", mode=0o755, force_lf=False)
         zip_add_file(zf, dex_path, "engine.dex", mode=0o644, force_lf=False)
 
     print(f"[SUCCESS] Packaged {out_zip} ({os.path.getsize(out_zip):,} bytes)", flush=True)
@@ -281,7 +366,9 @@ def main():
     so32_path = build_zygisk_so(ndk_bin, "armeabi-v7a", "armv7a-linux-androideabi26-clang++")
     daemon_path = build_pie_bin(ndk_bin, os.path.join("native", "src", "hub_daemon.cpp"), "cli_anythingd")
     cli_path = build_pie_bin(ndk_bin, os.path.join("native", "src", "cli_client.cpp"), "cli")
-    package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path)
+    agent_path = build_mobile_agent(ndk_bin)
+    npu_path = build_npu_steplessd(ndk_bin, find_llama_sdk())
+    package_zip(dex_path, so64_path, so32_path, daemon_path, cli_path, agent_path, npu_path)
 
 
 if __name__ == "__main__":

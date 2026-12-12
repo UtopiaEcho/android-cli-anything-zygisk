@@ -1,0 +1,15 @@
+#!/system/bin/sh
+NPU_DIR="/data/adb/cli_anything/npu"
+PIDF="$NPU_DIR/server.pid"
+if [ -f "$PIDF" ]; then
+  PID=$(head -n 1 "$PIDF" 2>/dev/null)
+  if [ -n "$PID" ]; then
+    kill "$PID" 2>/dev/null
+    sleep 1
+    kill -9 "$PID" 2>/dev/null
+  fi
+  rm -f "$PIDF"
+fi
+pkill -f npu_steplessd 2>/dev/null || true
+pkill -f llama-server 2>/dev/null || true
+echo "stopped"

@@ -47,6 +47,7 @@ jobs:
             dist/armeabi-v7a.so
             dist/cli_anythingd
             dist/cli
+            dist/mobile-agent
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')

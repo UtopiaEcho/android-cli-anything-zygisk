@@ -2,8 +2,8 @@
 SKIPUNZIP=0
 
 ui_print "========================================="
-ui_print "  Android CLI-Anything (Zygisk v3.1.0)"
-ui_print "  Zero-Xposed · Auto-Thaw Hub · Self-dlclose"
+ui_print "  Android CLI-Anything (Zygisk v3.3.0)"
+ui_print "  Zero-Xposed · Auto-Thaw Hub · Stepless NPU Agent"
 ui_print "========================================="
 
 if [ "$KSU" = "true" ]; then
@@ -26,7 +26,7 @@ fi
 
 # Deploy hot-reloadable runtime directory (/data/adb/cli_anything)
 DATA_DIR="/data/adb/cli_anything"
-mkdir -p "$DATA_DIR"
+mkdir -p "$DATA_DIR/npu/models"
 
 if [ -f "$MODPATH/engine.dex" ]; then
     cp -f "$MODPATH/engine.dex" "$DATA_DIR/engine.dex"
@@ -56,6 +56,10 @@ for binf in \
     "$MODPATH/zygisk/armeabi-v7a.so" \
     "$MODPATH/bin/cli_anythingd" \
     "$MODPATH/bin/cli" \
+    "$MODPATH/bin/mobile-agent" \
+    "$MODPATH/bin/npu_steplessd" \
+    "$MODPATH/bin/npu-start" \
+    "$MODPATH/bin/npu-stop" \
     "$MODPATH/service.sh" \
     "$MODPATH/action.sh" \
     "$MODPATH/uninstall.sh"; do
