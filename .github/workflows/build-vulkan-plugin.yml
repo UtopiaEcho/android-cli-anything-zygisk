@@ -81,7 +81,8 @@ jobs:
             -DVulkan_LIBRARY="$VK_LIB" \
             -DVulkan_GLSLC_EXECUTABLE="$GLSLC" \
             -DSPIRV-Headers_DIR=/usr/share/cmake/SPIRV-Headers \
-            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL"
 
           cmake --build build-vk --target ggml-vulkan -j "$(nproc)"
 
@@ -99,6 +100,10 @@ jobs:
           "$LLVM_BIN/llvm-readelf" -d out/libggml-vulkan.so | grep -E "NEEDED|SONAME"
           if "$LLVM_BIN/llvm-readelf" -d out/libggml-vulkan.so | grep -q "libc++_shared"; then
             echo "ERROR: unexpected libc++_shared dependency!"
+            exit 1
+          fi
+          if "$LLVM_BIN/llvm-readelf" --dyn-syms out/libggml-vulkan.so | grep -E " UND .*(_ZNSt6__ndk1|_ZTVNSt6__ndk1|_ZTISt)"; then
+            echo "ERROR: unresolved C++ STL symbols inside libggml-vulkan.so!"
             exit 1
           fi
           echo "=== EXPORTED INIT SYMBOLS ==="

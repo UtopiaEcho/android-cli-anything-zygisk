@@ -532,6 +532,16 @@ struct SteplessEngine {
         llama_backend_init();
         if (!backend_dir.empty()) {
             ggml_backend_load_all_from_path(backend_dir.c_str());
+            // Explicitly load optional libggml-vulkan.so DL plugin (libggml.so built with GGML_BACKEND_DL=OFF skips dir scan)
+            std::string vk_so = backend_dir + "/libggml-vulkan.so";
+            if (access(vk_so.c_str(), R_OK) == 0) {
+                ggml_backend_reg_t vreg = ggml_backend_load(vk_so.c_str());
+                if (vreg) {
+                    fprintf(stderr, "[steplessd] Loaded optional Vulkan backend plugin: %s\n", vk_so.c_str());
+                } else {
+                    fprintf(stderr, "[steplessd] WARN: ggml_backend_load(%s) returned null\n", vk_so.c_str());
+                }
+            }
         } else {
             ggml_backend_load_all();
         }
