@@ -18,7 +18,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DIST = os.path.join(ROOT, "dist")
-VERSION = "v3.3.0"
+VERSION = "v3.4.0"
 MODID = "cli_anything_zygisk"
 IS_WIN = platform.system() == "Windows"
 
@@ -203,6 +203,7 @@ def build_pie_bin(ndk_bin, src_rel, bin_name):
         os.path.join(ROOT, src_rel),
         "-o", out_bin,
         "-Wl,--as-needed",
+        "-lm",
         "-Wl,-z,max-page-size=16384",
         "-Wl,--gc-sections",
     ]

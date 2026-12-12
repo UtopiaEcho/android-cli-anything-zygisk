@@ -17,7 +17,7 @@ namespace {
 
 constexpr const char *kHubSocketName = "cli_anything_hub";
 constexpr const char *kScopePath = "/data/adb/cli_anything/scope.txt";
-constexpr const char *kVersion = "3.2.0";
+constexpr const char *kVersion = "3.4.0";
 constexpr size_t kMaxReqBytes = 256 * 1024;
 constexpr size_t kMaxRespBytes = 2 * 1024 * 1024;
 
@@ -641,6 +641,8 @@ void handle_hub_wait_node(const char *req, StrBuf *out) {
 
 void dispatch_json(const char *req, size_t rlen, StrBuf *out, int depth);
 
+#include "hub_extras.hpp"
+
 void handle_hub_batch(const char *req, StrBuf *out, int depth) {
     if (depth > 2) {
         format_error(out, "Nested batch depth exceeded");
@@ -791,6 +793,28 @@ void dispatch_json(const char *req, size_t rlen, StrBuf *out, int depth) {
             handle_hub_wait_node(req, out);
         } else if (strcmp(hub_cmd, "batch") == 0) {
             handle_hub_batch(req, out, depth);
+        } else if (strcmp(hub_cmd, "sms") == 0) {
+            handle_hub_sms(req, out);
+        } else if (strcmp(hub_cmd, "notify") == 0) {
+            handle_hub_notify(req, out);
+        } else if (strcmp(hub_cmd, "clip") == 0) {
+            handle_hub_clip(req, out);
+        } else if (strcmp(hub_cmd, "screen") == 0) {
+            handle_hub_screen(out);
+        } else if (strcmp(hub_cmd, "wake") == 0) {
+            handle_hub_wake(out);
+        } else if (strcmp(hub_cmd, "unlock") == 0) {
+            handle_hub_unlock(req, out);
+        } else if (strcmp(hub_cmd, "dump") == 0) {
+            handle_hub_dump(req, out);
+        } else if (strcmp(hub_cmd, "utap") == 0) {
+            handle_hub_utap(req, out);
+        } else if (strcmp(hub_cmd, "uswipe") == 0) {
+            handle_hub_uswipe(req, out);
+        } else if (strcmp(hub_cmd, "uclick") == 0) {
+            handle_hub_uclick(req, out);
+        } else if (strcmp(hub_cmd, "cdp") == 0) {
+            handle_hub_cdp(req, out);
         } else {
             format_error(out, "Unknown hub command");
         }
@@ -863,6 +887,10 @@ int main(int argc, char **argv) {
         if (daemon(0, 0) != 0) {
             close(srv);
             return 1;
+        }
+        // Close any inherited fds (e.g. ksud su pipes) so callers never block waiting for EOF
+        for (int fd = 3; fd < 64; ++fd) {
+            if (fd != srv) close(fd);
         }
     }
 

@@ -338,6 +338,8 @@ public class CliAnythingEngine {
                 return cmdActivity(req);
             case "back":
                 return cmdBack();
+            case "clip":
+                return cmdClip(req);
             default:
                 JSONObject r = new JSONObject();
                 r.put("ok", false);
@@ -2023,5 +2025,139 @@ public class CliAnythingEngine {
             r.put("backOn", a.getClass().getName());
             return r;
         });
+    }
+
+    private JSONObject cmdClip(JSONObject req) throws Exception {
+        String action = req.optString("action", "get");
+        String text = req.optString("text", "");
+        Context ctx = mApp;
+        if (ctx == null) {
+            Activity a = requireActivity();
+            if (a != null) ctx = a.getApplicationContext();
+        }
+        if (ctx == null) throw new IllegalStateException("No Context available for clipboard");
+        final Context fctx = ctx;
+        return runOnUi(() -> {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) fctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            JSONObject r = new JSONObject();
+            if ("set".equals(action)) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("cli", text));
+                r.put("ok", true);
+                r.put("action", "set");
+                r.put("text", text);
+                return r;
+            }
+            String cur = "";
+            android.content.ClipData cd = cm.getPrimaryClip();
+            if (cd != null && cd.getItemCount() > 0) {
+                CharSequence cs = cd.getItemAt(0).coerceToText(fctx);
+                if (cs != null) cur = cs.toString();
+            }
+            r.put("ok", true);
+            r.put("action", "get");
+            r.put("text", cur);
+            return r;
+        });
+    }
+
+    // Standalone app_process helper for system clipboard access when no scoped app is in foreground
+    public static void main(String[] args) {
+        try {
+            if (args.length < 2 || !"clip".equals(args[0])) {
+                System.out.println("{\"ok\":false,\"error\":\"Usage: clip get|set\"}");
+                return;
+            }
+            String action = args[1];
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            android.os.IBinder binder = (android.os.IBinder) smCls.getMethod("getService", String.class).invoke(null, "clipboard");
+            if (binder == null) {
+                System.out.println("{\"ok\":false,\"error\":\"clipboard service unavailable\"}");
+                return;
+            }
+            Class<?> stubCls = Class.forName("android.content.IClipboard$Stub");
+            Object svc = stubCls.getMethod("asInterface", android.os.IBinder.class).invoke(null, binder);
+            String callingPkg = "com.android.shell";
+
+            if ("set".equals(action)) {
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = System.in.read(buf)) > 0) baos.write(buf, 0, n);
+                String text = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+                android.content.ClipData cd = android.content.ClipData.newPlainText("cli", text);
+                boolean invoked = false;
+                for (Method m : svc.getClass().getMethods()) {
+                    if (!"setPrimaryClip".equals(m.getName())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    Object[] callArgs = new Object[pts.length];
+                    callArgs[0] = cd;
+                    int strIdx = 0;
+                    boolean okSig = true;
+                    for (int i = 1; i < pts.length; i++) {
+                        if (pts[i] == String.class) {
+                            callArgs[i] = (strIdx++ == 0) ? callingPkg : null;
+                        } else if (pts[i] == int.class) {
+                            callArgs[i] = 0;
+                        } else {
+                            okSig = false;
+                            break;
+                        }
+                    }
+                    if (okSig) {
+                        m.invoke(svc, callArgs);
+                        invoked = true;
+                        break;
+                    }
+                }
+                JSONObject r = new JSONObject();
+                r.put("ok", invoked);
+                r.put("action", "set");
+                r.put("text", text);
+                if (!invoked) r.put("error", "setPrimaryClip overload not matched");
+                System.out.println(r.toString());
+            } else {
+                android.content.ClipData cd = null;
+                boolean invoked = false;
+                for (Method m : svc.getClass().getMethods()) {
+                    if (!"getPrimaryClip".equals(m.getName())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    Object[] callArgs = new Object[pts.length];
+                    int strIdx = 0;
+                    boolean okSig = true;
+                    for (int i = 0; i < pts.length; i++) {
+                        if (pts[i] == String.class) {
+                            callArgs[i] = (strIdx++ == 0) ? callingPkg : null;
+                        } else if (pts[i] == int.class) {
+                            callArgs[i] = 0;
+                        } else {
+                            okSig = false;
+                            break;
+                        }
+                    }
+                    if (okSig) {
+                        cd = (android.content.ClipData) m.invoke(svc, callArgs);
+                        invoked = true;
+                        break;
+                    }
+                }
+                String text = "";
+                if (cd != null && cd.getItemCount() > 0) {
+                    CharSequence cs = cd.getItemAt(0).getText();
+                    if (cs == null && cd.getItemAt(0).getHtmlText() != null) cs = cd.getItemAt(0).getHtmlText();
+                    if (cs != null) text = cs.toString();
+                }
+                JSONObject r = new JSONObject();
+                r.put("ok", invoked);
+                r.put("action", "get");
+                r.put("text", text);
+                if (!invoked) r.put("error", "getPrimaryClip overload not matched");
+                System.out.println(r.toString());
+            }
+        } catch (Throwable t) {
+            Throwable c = (t.getCause() != null) ? t.getCause() : t;
+            String msg = c.getClass().getSimpleName() + ": " + c.getMessage();
+            System.out.println("{\"ok\":false,\"error\":\"" + msg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ") + "\"}");
+        }
     }
 }

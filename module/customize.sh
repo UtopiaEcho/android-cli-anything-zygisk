@@ -2,8 +2,8 @@
 SKIPUNZIP=0
 
 ui_print "========================================="
-ui_print "  Android CLI-Anything (Zygisk v3.3.0)"
-ui_print "  Zero-Xposed · Auto-Thaw Hub · Stepless NPU Agent"
+ui_print "  Android CLI-Anything (Zygisk v3.4.0)"
+ui_print "  Zero-Xposed · uinput Touch · Chrome CDP · Auto-Thaw Hub"
 ui_print "========================================="
 
 if [ "$KSU" = "true" ]; then

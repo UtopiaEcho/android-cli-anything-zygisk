@@ -1,6 +1,6 @@
 id=cli_anything_zygisk
 name=Android CLI-Anything (Zygisk)
-version=v3.3.0
-versionCode=330
+version=v3.4.0
+versionCode=340
 author=UtopiaEcho
-description=Stealth L3 Zygisk in-memory DEX 3-in-1 Android CLI bridge (Multi-Window View + R8 Flutter/Compose + X5/ShadowDOM WebView + Auto-Thaw Hub + Native cli + On-Device Stepless Dynamic KV Hexagon NPU Mobile-Agent) with zero Xposed and zero MCP.
+description=Stealth L3 Zygisk in-memory DEX Android CLI bridge (Multi-Window + R8 Flutter/Compose + X5/ShadowDOM + Auto-Thaw Hub + /dev/uinput Hardware Touch + Chrome CDP + SMS/Notify/Clip + Cold UI Fallback + Optional Stepless NPU Agent).

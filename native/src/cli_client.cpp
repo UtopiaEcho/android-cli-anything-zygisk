@@ -110,14 +110,17 @@ int send_hub_json(const char *json, size_t len) {
 
 void usage() {
     fprintf(stderr,
-            "Android CLI-Anything Native On-Phone Client (v3.2.0)\n"
+            "Android CLI-Anything Native On-Phone Client (v3.4.0)\n"
             "Usage:\n"
-            "  cli ping | fg | sockets\n"
+            "  cli ping | fg | sockets | screen | wake | unlock <pin>\n"
             "  cli scope list | add <pkg> | remove <pkg>\n"
             "  cli launch <pkg_or_pkg/.Activity>\n"
             "  cli status [pkg] | back [pkg]\n"
-            "  cli tree [pkg] [filter] | sem [pkg] [filter]\n"
+            "  cli tree [pkg] [filter] | sem [pkg] [filter] | dump [filter]\n"
             "  cli click <pkg> <text> | click-id <pkg> <id> | click-desc <pkg> <desc> | click-ref <pkg> <@vN/@sN>\n"
+            "  cli utap <x> <y> [ms] | uswipe <x1> <y1> <x2> <y2> [ms] | uclick <pkg> <@vN|text>\n"
+            "  cli sms [limit] | notify [limit] [filter] | clip [set <text>]\n"
+            "  cli cdp sockets | list | dom [tab] | eval <js> [tab] | nav <url> [tab]\n"
             "  cli type <pkg> <value> [id]\n"
             "  cli run <json | ->\n"
             "  cli batch <json-array | ->\n");
@@ -173,8 +176,62 @@ int main(int argc, char **argv) {
     FILE *fp = open_memstream(&mem, &mlen);
     if (!fp) return 1;
 
-    if (strcmp(cmd, "ping") == 0 || strcmp(cmd, "fg") == 0 || strcmp(cmd, "sockets") == 0) {
+    if (strcmp(cmd, "ping") == 0 || strcmp(cmd, "fg") == 0 || strcmp(cmd, "sockets") == 0 ||
+        strcmp(cmd, "screen") == 0 || strcmp(cmd, "wake") == 0) {
         fprintf(fp, "{\"hub\":\"%s\"}\n", cmd);
+    } else if (strcmp(cmd, "unlock") == 0) {
+        fputs("{\"hub\":\"unlock\"", fp);
+        if (argc >= 3) { fputs(",\"pin\":", fp); append_escaped(fp, argv[2]); }
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "dump") == 0) {
+        fputs("{\"hub\":\"dump\"", fp);
+        if (argc >= 3) { fputs(",\"filter\":", fp); append_escaped(fp, argv[2]); }
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "sms") == 0) {
+        fputs("{\"hub\":\"sms\"", fp);
+        if (argc >= 3) fprintf(fp, ",\"limit\":%d", atoi(argv[2]));
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "notify") == 0) {
+        fputs("{\"hub\":\"notify\"", fp);
+        if (argc >= 3) fprintf(fp, ",\"limit\":%d", atoi(argv[2]));
+        if (argc >= 4) { fputs(",\"filter\":", fp); append_escaped(fp, argv[3]); }
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "clip") == 0) {
+        if (argc >= 4 && strcmp(argv[2], "set") == 0) {
+            fputs("{\"hub\":\"clip\",\"action\":\"set\",\"text\":", fp);
+            append_escaped(fp, argv[3]);
+            fputs("}\n", fp);
+        } else {
+            fputs("{\"hub\":\"clip\",\"action\":\"get\"}\n", fp);
+        }
+    } else if (strcmp(cmd, "utap") == 0 && argc >= 4) {
+        fprintf(fp, "{\"hub\":\"utap\",\"x\":%d,\"y\":%d", atoi(argv[2]), atoi(argv[3]));
+        if (argc >= 5) fprintf(fp, ",\"ms\":%d", atoi(argv[4]));
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "uswipe") == 0 && argc >= 6) {
+        fprintf(fp, "{\"hub\":\"uswipe\",\"x1\":%d,\"y1\":%d,\"x2\":%d,\"y2\":%d",
+                atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
+        if (argc >= 7) fprintf(fp, ",\"ms\":%d", atoi(argv[6]));
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "uclick") == 0 && argc >= 4) {
+        fputs("{\"hub\":\"uclick\",\"pkg\":", fp); append_escaped(fp, argv[2]);
+        if (argv[3][0] == '@') { fputs(",\"ref\":", fp); append_escaped(fp, argv[3]); }
+        else { fputs(",\"text\":", fp); append_escaped(fp, argv[3]); }
+        if (argc >= 5) fprintf(fp, ",\"ms\":%d", atoi(argv[4]));
+        fputs("}\n", fp);
+    } else if (strcmp(cmd, "cdp") == 0 && argc >= 3) {
+        const char *act = argv[2];
+        fputs("{\"hub\":\"cdp\",\"action\":", fp); append_escaped(fp, act);
+        if ((strcmp(act, "eval") == 0) && argc >= 4) {
+            fputs(",\"js\":", fp); append_escaped(fp, argv[3]);
+            if (argc >= 5) fprintf(fp, ",\"tab\":%d", atoi(argv[4]));
+        } else if ((strcmp(act, "nav") == 0) && argc >= 4) {
+            fputs(",\"url\":", fp); append_escaped(fp, argv[3]);
+            if (argc >= 5) fprintf(fp, ",\"tab\":%d", atoi(argv[4]));
+        } else if ((strcmp(act, "dom") == 0) && argc >= 4) {
+            fprintf(fp, ",\"tab\":%d", atoi(argv[3]));
+        }
+        fputs("}\n", fp);
     } else if (strcmp(cmd, "scope") == 0 && argc >= 3) {
         fputs("{\"hub\":\"scope\",\"action\":", fp);
         append_escaped(fp, argv[2]);
